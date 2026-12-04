@@ -1,1 +1,1 @@
-# El Monitor solo usa la biblioteca estándar (sockets, ssl, urllib)
+cryptography
