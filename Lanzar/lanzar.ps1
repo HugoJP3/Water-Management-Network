@@ -28,6 +28,7 @@ Set-Location $ProjectRoot
 # ------------------------------------------------------------------------------
 $envFile = Join-Path $ProjectRoot ".env"
 $EC2_PUBLIC_IP = "localhost"
+$REGISTRY_API_KEY = ""
 
 if (Test-Path $envFile) {
     Get-Content $envFile | ForEach-Object {
@@ -35,6 +36,9 @@ if (Test-Path $envFile) {
         if ($line -match "^EC2_PUBLIC_IP=(.*)$") {
             $val = $matches[1].Trim().Trim('"').Trim("'")
             if ($val) { $EC2_PUBLIC_IP = $val }
+        }
+        if ($line -match "^REGISTRY_API_KEY=(.*)$") {
+            $REGISTRY_API_KEY = $matches[1].Trim().Trim('"').Trim("'")
         }
     }
 }
@@ -45,6 +49,21 @@ if ($env:EC2_PUBLIC_IP) {
 
 $CENTRAL_PORT = 5000
 $KAFKA_PORT = 9092
+$REGISTRY_PORT = 8443
+
+# IP de este PC vista hacia el servidor (para la auditoría de los FO).
+# Un socket UDP "conectado" no envía nada: solo pregunta al sistema qué IP
+# local usaría para llegar al servidor.
+$LOCAL_IP = ""
+try {
+    $udp = New-Object System.Net.Sockets.UdpClient
+    $udp.Connect($EC2_PUBLIC_IP, $KAFKA_PORT)
+    $LOCAL_IP = $udp.Client.LocalEndPoint.Address.ToString()
+    $udp.Close()
+} catch { }
+
+$credDir = Join-Path $ProjectRoot "credenciales"
+$certFile = Join-Path $ProjectRoot "certs\cert.pem"
 $PUERTO_BASE_WS = 6000
 
 # ------------------------------------------------------------------------------
@@ -84,6 +103,7 @@ function Mostrar-Ayuda {
     Write-Host "  IP Servidor (EC2 / Local) : $EC2_PUBLIC_IP"
     Write-Host "  Kafka                     : $EC2_PUBLIC_IP`:$KAFKA_PORT"
     Write-Host "  Central Sockets           : $EC2_PUBLIC_IP`:$CENTRAL_PORT"
+    Write-Host "  WM_Registry (HTTPS)       : $EC2_PUBLIC_IP`:$REGISTRY_PORT"
     Write-Host "=================================================================" -ForegroundColor Cyan
 }
 
@@ -127,6 +147,21 @@ function Obtener-Ubicacion([string]$id) {
         }
     }
     return "Alicante"
+}
+
+# Comando docker del Monitor (Release 2: Registry, API key, credenciales y certificado)
+function Construir-ArgsMonitor([string]$nameM, [int]$puerto, [string]$wsId, [string]$ubicacion) {
+    if (-not (Test-Path $credDir)) { New-Item -ItemType Directory -Force $credDir | Out-Null }
+    $a = @("docker", "run", "-it", "--rm", "--name", $nameM,
+           "-p", "${puerto}:${puerto}",
+           "-e", "REGISTRY_API_KEY=$REGISTRY_API_KEY",
+           "-v", "${credDir}:/app/credenciales")
+    if (Test-Path $certFile) {
+        $a += @("-v", "${certFile}:/app/certs/cert.pem:ro")
+    }
+    $a += @("wm_ws_m", "$puerto", "${EC2_PUBLIC_IP}:${CENTRAL_PORT}", $wsId, $ubicacion,
+            "--registry", "${EC2_PUBLIC_IP}:${REGISTRY_PORT}")
+    return ,$a
 }
 
 # ------------------------------------------------------------------------------
@@ -309,7 +344,7 @@ switch ($Tipo) {
             $foId = "FO-{0:D2}" -f $num
             $contName = "fo_{0:D2}" -f $num
 
-            $argsList = @("docker", "run", "-it", "--rm", "--name", $contName)
+            $argsList = @("docker", "run", "-it", "--rm", "--name", $contName, "-e", "FO_IP=$LOCAL_IP")
             if (Test-Path $peticionesDir) {
                 $argsList += @("-v", "${peticionesDir}:/app/peticiones")
             }
@@ -351,16 +386,7 @@ switch ($Tipo) {
 
             $ubicacion = if ($Extra -and ($TargetId -or $Cantidad -eq 1)) { $Extra } else { Obtener-Ubicacion $wsId }
 
-            $cmdArgsM = @(
-                "docker", "run", "-it", "--rm",
-                "--name", $nameM,
-                "-p", "${puerto}:${puerto}",
-                "wm_ws_m",
-                "$puerto",
-                "${EC2_PUBLIC_IP}:${CENTRAL_PORT}",
-                $wsId,
-                $ubicacion
-            )
+            $cmdArgsM = Construir-ArgsMonitor $nameM $puerto $wsId $ubicacion
 
             $cmdArgsE = @(
                 "docker", "run", "-it", "--rm",
@@ -460,16 +486,7 @@ switch ($Tipo) {
             $nameM = "ws_m_{0:D2}" -f $num
             $ubicacion = if ($Extra -and ($TargetId -or $Cantidad -eq 1)) { $Extra } else { Obtener-Ubicacion $wsId }
 
-            $cmdArgsM = @(
-                "docker", "run", "-it", "--rm",
-                "--name", $nameM,
-                "-p", "${puerto}:${puerto}",
-                "wm_ws_m",
-                "$puerto",
-                "${EC2_PUBLIC_IP}:${CENTRAL_PORT}",
-                $wsId,
-                $ubicacion
-            )
+            $cmdArgsM = Construir-ArgsMonitor $nameM $puerto $wsId $ubicacion
             Write-Host "-> Abriendo Monitor $wsId ($ubicacion) en puerto :$puerto..." -ForegroundColor Yellow
             Abrir-Terminal "[$wsId Monitor] :$puerto" $cmdArgsM
             Start-Sleep -Milliseconds 300

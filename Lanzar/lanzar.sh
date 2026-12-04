@@ -22,11 +22,27 @@ cd "$DIR" || exit 1
 
 if [ -f "$DIR/.env" ]; then
     EC2_PUBLIC_IP=$(grep -E '^EC2_PUBLIC_IP=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    REGISTRY_API_KEY=$(grep -E '^REGISTRY_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
 fi
 
 EC2_PUBLIC_IP="${EC2_PUBLIC_IP:-localhost}"
 CENTRAL_PORT="5000"
 KAFKA_PORT="9092"
+REGISTRY_PORT="8443"
+CRED_DIR="$DIR/credenciales"
+CERT_FILE="$DIR/certs/cert.pem"
+
+# IP de este PC vista hacia el servidor (auditoría de los FO). Con UDP
+# "connect" no se envía nada: solo se pregunta qué IP local se usaría.
+LOCAL_IP=$(python3 -c "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect((sys.argv[1],9092)); print(s.getsockname()[0])" "$EC2_PUBLIC_IP" 2>/dev/null)
+
+# Comando docker del Monitor (Release 2: Registry, API key, credenciales y certificado)
+construir_cmd_monitor() {   # $1=nombre $2=puerto $3=WS_ID $4=ubicacion
+    mkdir -p "$CRED_DIR"
+    local certvol=""
+    [ -f "$CERT_FILE" ] && certvol="-v \"$CERT_FILE:/app/certs/cert.pem:ro\""
+    echo "docker run -it --rm --name $1 -p $2:$2 -e REGISTRY_API_KEY=$REGISTRY_API_KEY -v \"$CRED_DIR:/app/credenciales\" $certvol wm_ws_m $2 $EC2_PUBLIC_IP:$CENTRAL_PORT $3 \"$4\" --registry $EC2_PUBLIC_IP:$REGISTRY_PORT"
+}
 PUERTO_BASE_WS=6000
 
 mostrar_ayuda() {
@@ -167,7 +183,7 @@ case "$TIPO" in
             FICHERO_ARG=""
             if [ -n "$EXTRA" ]; then FICHERO_ARG=" $EXTRA"; fi
 
-            CMD="docker run -it --rm --name $CONT_NAME $VOLS wm_fo $EC2_PUBLIC_IP:$KAFKA_PORT $FO_ID$FICHERO_ARG"
+            CMD="docker run -it --rm --name $CONT_NAME -e FO_IP=$LOCAL_IP $VOLS wm_fo $EC2_PUBLIC_IP:$KAFKA_PORT $FO_ID$FICHERO_ARG"
             echo "-> Lanzando $FO_ID..."
             lanzar_terminal "[$FO_ID] Field Operator" "$CMD"
             sleep 0.2
@@ -208,7 +224,7 @@ case "$TIPO" in
                 UBICACION=$(obtener_ubicacion "$WS_ID")
             fi
 
-            CMD_MONITOR="docker run -it --rm --name $NAME_M -p $PUERTO:$PUERTO wm_ws_m $PUERTO $EC2_PUBLIC_IP:$CENTRAL_PORT $WS_ID \"$UBICACION\""
+            CMD_MONITOR=$(construir_cmd_monitor "$NAME_M" "$PUERTO" "$WS_ID" "$UBICACION")
             CMD_ENGINE="docker run -it --rm --name $NAME_E --add-host=host.docker.internal:host-gateway wm_ws_e $EC2_PUBLIC_IP:$KAFKA_PORT host.docker.internal:$PUERTO"
 
             echo "-> Abriendo Monitor $WS_ID ($UBICACION) :$PUERTO..."
@@ -271,7 +287,7 @@ case "$TIPO" in
             PUERTO=$((PUERTO_BASE_WS + num))
             NAME_M=$(printf "ws_m_%02d" "$num")
             UBICACION="${EXTRA:-$(obtener_ubicacion "$WS_ID")}"
-            CMD_MONITOR="docker run -it --rm --name $NAME_M -p $PUERTO:$PUERTO wm_ws_m $PUERTO $EC2_PUBLIC_IP:$CENTRAL_PORT $WS_ID \"$UBICACION\""
+            CMD_MONITOR=$(construir_cmd_monitor "$NAME_M" "$PUERTO" "$WS_ID" "$UBICACION")
             echo "-> Lanzando Monitor $WS_ID ($UBICACION) en puerto :$PUERTO..."
             lanzar_terminal "[$WS_ID Monitor] :$PUERTO" "$CMD_MONITOR"
             sleep 0.3
