@@ -36,6 +36,8 @@ def _state() -> dict:
             "key_revoked": bool(s["key_revoked"]),
             "has_key": bool(s["has_key"]),
             "crypto_error": crypto_bad.get(s["id"]),
+            "weather": (f"{s['weather_reason']} en {s['weather_city']}"
+                        if s["weather_alert"] else None),
         } for s in stations],
         "summary": summary,
         "operators": logic.operators_overview(),
@@ -360,6 +362,7 @@ function formatUptime(secs) {
 function secNote(s) {
   if (s.key_revoked) return " · claves revocadas";
   if (s.crypto_error) return " · ⚠ mensajes no comprensibles";
+  if (s.weather) return " · ☁ alerta climática (" + s.weather + ")";
   return "";
 }
 

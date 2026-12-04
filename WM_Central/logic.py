@@ -121,6 +121,7 @@ def _crypto_incident(ws_id: str, motivo: str):
     if nueva:       # solo se avisa al cambiar de estado, no en cada mensaje
         log(f"ERROR: Imposible conectar con {ws_id}. Mensajes no comprensibles ({motivo})")
         audit(A.CRYPTO_ERROR, ws_id, "", motivo, "ERROR")
+        _db_quiet(db.set_crypto_issue, ws_id, motivo)   # para API_Central / Front
 
 
 def _crypto_ok(ws_id: str):
@@ -129,6 +130,16 @@ def _crypto_ok(ws_id: str):
     if estaba:
         log(f"{ws_id} -> comunicación cifrada RESTABLECIDA")
         audit(A.CRYPTO_OK, ws_id, "", "Las claves vuelven a coincidir")
+        _db_quiet(db.clear_crypto_issue, ws_id)
+
+
+def _db_quiet(fn, *args):
+    """Escritura secundaria en la BD (solo informativa): si falla, se avisa
+    pero no se interrumpe lo que se estaba haciendo."""
+    try:
+        fn(*args)
+    except Exception as e:
+        log(f"AVISO: no se pudo actualizar la BD ({fn.__name__}): {e}")
 
 
 def crypto_issues() -> dict:
@@ -519,6 +530,7 @@ def revoke_keys(ws_id: str, actor: str = "PANEL", ip: str = ""):
     db.revoke_key(ws_id)
     with _lock:
         _crypto_bad.pop(ws_id, None)
+    _db_quiet(db.clear_crypto_issue, ws_id)
     log(f"{ws_id} -> claves REVOCADAS: fuera de servicio hasta que se reautentique")
     audit(A.KEY_REVOKED, actor, ip, f"{ws_id}: claves revocadas, WS fuera de servicio", "WARNING")
 
@@ -550,6 +562,57 @@ def sync_station(ws_id: str):
     if st and st["blocked"]:
         send_ws(ws_id, "BLOCK")
         log(f"{ws_id} -> reconectada: se reenvía BLOCK (sigue fuera de servicio)")
+    if st and st["weather_alert"]:
+        send_ws(ws_id, "WEATHER_STOP")
+        log(f"{ws_id} -> reconectada: sigue con alerta climática (se reenvía la parada)")
+
+
+# ------------------------------------------------- alertas de WM_W (clima)
+# WM_W -> API_Central -> tabla weather_alert -> CENTRAL (cada segundo).
+# _weather_on: estaciones a las que CENTRAL ya ha aplicado la alerta.
+_weather_on = set()
+
+
+def apply_weather():
+    """Compara las alertas de la BD con las ya aplicadas y actúa en los cambios.
+
+    Alerta nueva: se manda WEATHER_STOP a la WS. Si está regando, el riego
+    NO se corta: termina con normalidad y después la WS queda FUERA DE
+    SERVICIO (lo deriva database._derive_status). Alerta cancelada:
+    WEATHER_OK y la WS se restaura."""
+    alertas = db.active_weather_alerts()
+    for ws_id, a in alertas.items():
+        if ws_id in _weather_on:
+            continue
+        _weather_on.add(ws_id)
+        lugar, motivo = a["city"] or "?", a["reason"] or "clima adverso"
+        st = db.get_station(ws_id)
+        regando = bool(st and st["watering"])
+        log(f"ALERTA CLIMÁTICA en {ws_id} ({lugar}): {motivo}. "
+            + ("El riego en curso terminará con normalidad y después la WS quedará "
+               "FUERA DE SERVICIO" if regando else "WS FUERA DE SERVICIO"))
+        audit(A.WEATHER_ALERT, "WM_W", "", f"{ws_id} ({lugar}): {motivo}", "WARNING")
+        send_ws(ws_id, "WEATHER_STOP", quiet=True)
+    for ws_id in list(_weather_on):
+        if ws_id not in alertas:
+            _weather_on.discard(ws_id)
+            log(f"Alerta climática CANCELADA en {ws_id}: la estación se restaura")
+            audit(A.WEATHER_CLEAR, "WM_W", "", f"{ws_id}: clima favorable")
+            send_ws(ws_id, "WEATHER_OK", quiet=True)
+
+
+# ------------------------------------------- órdenes del Front (API_Central)
+def process_front_commands():
+    """Ejecuta las órdenes que el Front ha dejado en la BD vía API_Central."""
+    for cmd in db.pending_front_commands():
+        actor = cmd["actor"] or "FRONT"
+        if cmd["action"] == "stop":
+            res = stop_watering(cmd["ws_id"], actor, cmd["ip"] or "")
+            ok = bool(res) and all(r[1] for r in res)
+            texto = "; ".join(f"{w}: {'riego detenido' if k else m}" for w, k, m in res)
+            db.finish_front_command(cmd["id"], "DONE" if ok else "FAILED", texto)
+        else:
+            db.finish_front_command(cmd["id"], "FAILED", f"Acción desconocida: {cmd['action']}")
 
 
 def broadcast_stations():
