@@ -69,6 +69,16 @@ def init_db():
                 level   TEXT NOT NULL DEFAULT 'INFO'
             )""")
         # --- Tablas propias de CENTRAL ---
+        # ws_keys: clave simétrica ÚNICA de cada WS (Fernet, ver crypto.py).
+        # revoked = 1 -> CENTRAL la ha revocado: la WS queda fuera de servicio
+        # hasta que su Monitor se vuelva a autenticar desde el menú.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ws_keys (
+                ws_id      TEXT PRIMARY KEY,
+                crypto_key TEXT,
+                revoked    INTEGER NOT NULL DEFAULT 0,
+                issued_at  TEXT
+            )""")
         c.execute("""
             CREATE TABLE IF NOT EXISTS watering_station (
                 id          TEXT PRIMARY KEY,
@@ -104,6 +114,7 @@ def init_db():
         # mientras CENTRAL estaba apagada, o restos de la Release 1).
         c.execute("DELETE FROM watering_station "
                   "WHERE id NOT IN (SELECT id FROM registry)")
+        c.execute("DELETE FROM ws_keys WHERE ws_id NOT IN (SELECT id FROM registry)")
 
 
 # ----------------------------------------------------------------- Registry
@@ -132,6 +143,42 @@ def check_token(ws_id, token):
     if reg["token_expires"] is not None and time.time() > reg["token_expires"]:
         return False, "Token caducado: renuévalo en WM_Registry"
     return True, reg["location"]
+
+
+# ------------------------------------------------- Claves simétricas por WS
+def get_key(ws_id):
+    """Devuelve (clave o None, revocada: bool)."""
+    with _conn() as c:
+        row = c.execute("SELECT crypto_key, revoked FROM ws_keys WHERE ws_id = ?",
+                        (ws_id,)).fetchone()
+    if row is None:
+        return None, False
+    return row["crypto_key"], bool(row["revoked"])
+
+
+def set_key(ws_id, key):
+    """Guarda una clave nueva y quita la marca de revocada."""
+    with _conn() as c:
+        c.execute("""INSERT INTO ws_keys (ws_id, crypto_key, revoked, issued_at)
+                     VALUES (?, ?, 0, ?)
+                     ON CONFLICT(ws_id) DO UPDATE SET
+                        crypto_key = excluded.crypto_key, revoked = 0,
+                        issued_at = excluded.issued_at""",
+                  (ws_id, key, datetime.now().isoformat(timespec="seconds")))
+
+
+def revoke_key(ws_id):
+    """Borra la clave de la WS y la marca como revocada."""
+    with _conn() as c:
+        c.execute("""INSERT INTO ws_keys (ws_id, crypto_key, revoked) VALUES (?, NULL, 1)
+                     ON CONFLICT(ws_id) DO UPDATE SET crypto_key = NULL, revoked = 1""",
+                  (ws_id,))
+
+
+def delete_key(ws_id):
+    """La WS se ha dado de baja: su clave deja de tener sentido."""
+    with _conn() as c:
+        c.execute("DELETE FROM ws_keys WHERE ws_id = ?", (ws_id,))
 
 
 # ---------------------------------------------------------------- Auditoría
@@ -186,6 +233,9 @@ def list_operators():
 
 # ----------------------------------------------------------------- estaciones
 def _derive_status(row) -> str:
+    # Claves revocadas por CENTRAL: fuera de servicio aunque esté desconectada
+    if row["key_revoked"]:
+        return OUT_OF_SERVICE
     if not row["connected"]:
         return DISCONNECTED
     if row["blocked"]:
@@ -339,8 +389,12 @@ _STATION_SELECT = """
            COALESCE(w.volume, 0)        AS volume,
            w.operator_id                AS operator_id,
            w.last_seen                  AS last_seen,
-           r.token_expires              AS token_expires
-    FROM registry r LEFT JOIN watering_station w ON w.id = r.id
+           r.token_expires              AS token_expires,
+           COALESCE(k.revoked, 0)       AS key_revoked,
+           k.crypto_key IS NOT NULL     AS has_key
+    FROM registry r
+         LEFT JOIN watering_station w ON w.id = r.id
+         LEFT JOIN ws_keys k          ON k.ws_id = r.id
 """
 
 

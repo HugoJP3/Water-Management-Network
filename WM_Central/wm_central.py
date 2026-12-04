@@ -25,10 +25,12 @@ import argparse
 import os
 import signal
 import socket
+import ssl
 import threading
 import traceback
 
 import audit as A
+import crypto
 import database as db
 import logic
 from audit import audit
@@ -43,6 +45,9 @@ HEARTBEAT_TIMEOUT = 3
 # Conexión vigente de cada estación: {"WS-01": <socket>}
 _active = {}
 _active_lock = threading.Lock()
+
+# Contexto TLS de servidor (se crea en main con certs/cert.pem y certs/key.pem)
+_tls = None
 
 
 # ------------------------------------------------------------ lógica de STATUS
@@ -71,27 +76,45 @@ def process_status(ws_id: str, state: str, ip: str = ""):
 
 
 # ------------------------------------------------------- hilo de cada Monitor
-def handle_monitor(conn: socket.socket, addr):
-    """Atiende a un Monitor durante toda su conexión (un hilo por Monitor)."""
-    ws_id = None
-    try:
-        conn.settimeout(HEARTBEAT_TIMEOUT)
+def handle_monitor(raw: socket.socket, addr):
+    """Atiende a un Monitor durante toda su conexión (un hilo por Monitor).
 
-        # 1) Handshake ENQ/ACK
+    Release 2:
+      - El socket va dentro de TLS (sockets seguros): el token y la clave
+        simétrica que se entrega nunca viajan en claro.
+      - AUTH#id#token[#RENEW]  ->  ACK_AUTH#OK#<clave>  |  ACK_AUTH#KO#motivo
+      - Los latidos STATUS van además CIFRADOS con la clave de la WS (Fernet).
+    """
+    ws_id = None
+    conn = raw
+    try:
+        raw.settimeout(HEARTBEAT_TIMEOUT)
+        # 0) Handshake TLS (dentro del hilo: un cliente lento no bloquea accept)
+        try:
+            conn = _tls.wrap_socket(raw, server_side=True)
+        except (ssl.SSLError, OSError) as e:
+            log(f"{addr[0]} -> handshake TLS fallido ({e})")
+            audit(A.TLS_FAIL, "?", addr[0], f"Handshake TLS fallido: {e}", "WARNING")
+            return
+
+        # 1) Handshake ENQ/ACK del protocolo de tramas
         if not proto.server_handshake(conn):
             log(f"{addr} -> handshake inválido, se cierra")
             return
 
         # 2) El primer mensaje debe ser AUTH#id#token (token que el Monitor
-        #    obtuvo al darse de alta en WM_Registry)
+        #    obtuvo al darse de alta en WM_Registry). RENEW = reautenticación
+        #    pedida desde el menú del Monitor (necesaria tras una revocación).
         fields = proto.unpack(proto.recv_message(conn))
-        if len(fields) != 3 or fields[0] != "AUTH" or not fields[1] or not fields[2]:
+        if (len(fields) not in (3, 4) or fields[0] != "AUTH"
+                or not fields[1] or not fields[2]):
             proto.send_message(conn, proto.pack(
                 "ACK_AUTH", "KO", "Mensaje de autenticación inválido"))
             log(f"{addr} -> autenticación mal formada: {fields[:2]}")
             audit(A.AUTH_FAIL, "?", addr[0], "Mensaje de autenticación mal formado", "WARNING")
             return
-        _, auth_id, token = fields
+        auth_id, token = fields[1], fields[2]
+        renew = len(fields) == 4 and fields[3] == "RENEW"
 
         # 2b) Validar las credenciales contra la tabla del Registry
         ok, info = db.check_token(auth_id, token)
@@ -101,6 +124,25 @@ def handle_monitor(conn: socket.socket, addr):
             audit(A.AUTH_FAIL, auth_id, addr[0], info, "WARNING")
             return
         ws_id, location = auth_id, info
+
+        # 2c) Clave simétrica ÚNICA de esta WS
+        key, revoked = db.get_key(ws_id)
+        if revoked and not renew:
+            # Una reconexión automática NO basta: hay que reautenticarse a mano
+            motivo = ("REVOCADA: CENTRAL ha revocado las claves de esta WS. "
+                      "Autentícate de nuevo desde el menú del Monitor")
+            proto.send_message(conn, proto.pack("ACK_AUTH", "KO", motivo))
+            log(f"{ws_id} -> autenticación rechazada: claves revocadas")
+            audit(A.AUTH_FAIL, ws_id, addr[0], "Claves revocadas: falta reautenticación manual",
+                  "WARNING")
+            ws_id = None            # no llegó a conectarse: no tocar su estado
+            return
+        if key is None or revoked:
+            key = crypto.generate_key()
+            db.set_key(ws_id, key)
+            audit(A.KEY_ISSUED, ws_id, addr[0], "Nueva clave simétrica entregada")
+        # Si ya tenía una clave válida se reutiliza: así un reinicio de CENTRAL
+        # o del Monitor no obliga a cambiar la clave del Engine en mitad de un riego.
 
         # 3) Si ya había una conexión de esa estación, la nueva la sustituye
         with _active_lock:
@@ -112,23 +154,35 @@ def handle_monitor(conn: socket.socket, addr):
             except OSError:
                 pass
 
-        # 4) Alta/reconexión en la BD y confirmación al Monitor
+        # 4) Alta/reconexión en la BD y confirmación al Monitor (con la clave)
         db.register_station(ws_id, location)
-        proto.send_message(conn, proto.pack("ACK_AUTH", "OK"))
+        proto.send_message(conn, proto.pack("ACK_AUTH", "OK", key))
         log(f"{ws_id} -> autenticada/conectada ({location}) desde {addr[0]}")
         audit(A.AUTH_OK, ws_id, addr[0], f"Autenticación correcta ({location})")
         logic.restore_session(ws_id)
         logic.sync_station(ws_id)        # si estaba bloqueada, se lo recordamos
 
-        # 5) Bucle de latidos
+        # 5) Bucle de latidos (cifrados)
         while True:
-            fields = proto.unpack(proto.recv_message(conn))
-            # Si la estación se ha dado de baja en el Registry mientras estaba
-            # conectada, cortamos: deja de estar autorizada.
+            cifrado = proto.recv_message(conn)
+            # ¿Se ha dado de baja en el Registry estando conectada? -> fuera
             if db.get_registry(ws_id) is None:
                 log(f"{ws_id} -> dada de BAJA en WM_Registry: se cierra su conexión")
                 audit(A.WS_UNREGISTERED, ws_id, addr[0],
                       "Baja en WM_Registry con la WS conectada", "WARNING")
+                db.delete_key(ws_id)
+                break
+            # ¿CENTRAL ha revocado sus claves? -> fuera de servicio
+            key, revoked = db.get_key(ws_id)
+            if revoked or not key:
+                log(f"{ws_id} -> claves revocadas: se cierra su conexión (FUERA DE SERVICIO)")
+                break
+            try:
+                fields = proto.unpack(crypto.decrypt(key, cifrado))
+            except crypto.CryptoError:
+                log(f"ERROR: Imposible entender a {ws_id}. Mensajes no comprensibles "
+                    "(latido con otra clave): se cierra la conexión")
+                audit(A.CRYPTO_ERROR, ws_id, addr[0], "Latido del Monitor no descifrable", "ERROR")
                 break
             if len(fields) == 3 and fields[0] == "STATUS" and fields[1] == ws_id:
                 process_status(ws_id, fields[2], addr[0])
@@ -137,7 +191,7 @@ def handle_monitor(conn: socket.socket, addr):
 
     except (OSError, ValueError) as e:
         if ws_id is None:
-            log(f"{addr} -> conexión terminada antes de registrarse ({e})")
+            log(f"{addr} -> conexión terminada antes de autenticarse ({e})")
     finally:
         # Solo marcamos DESCONECTADA si esta conexión sigue siendo la vigente
         if ws_id is not None:
@@ -210,7 +264,20 @@ def main():
                         help="Puerto HTTP del panel web (por defecto $PORT o 8080)")
     parser.add_argument("--no-panel", action="store_true",
                         help="No arrancar el panel web")
+    parser.add_argument("--cert", default=os.environ.get("TLS_CERT", "certs/cert.pem"),
+                        help="certificado TLS del socket de los Monitores")
+    parser.add_argument("--key", default=os.environ.get("TLS_KEY", "certs/key.pem"),
+                        help="clave privada del certificado")
     args = parser.parse_args()
+
+    # Sockets seguros: TLS 1.2 o superior con nuestro certificado autofirmado
+    global _tls
+    for f in (args.cert, args.key):
+        if not os.path.exists(f):
+            raise SystemExit(f"ERROR: no existe {f}. Genera el certificado con certs/generar_certs.sh")
+    _tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    _tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    _tls.load_cert_chain(args.cert, args.key)
 
     # Al arrancar: crear tablas y dejar todas las estaciones DESCONECTADAS
     db.init_db()
@@ -243,7 +310,7 @@ def main():
     server.bind(("0.0.0.0", args.port))
     server.listen()
     server.settimeout(1.0)   # para que Ctrl+C funcione también en Windows
-    log(f"WM_Central escuchando sockets en el puerto {args.port}")
+    log(f"WM_Central escuchando sockets seguros (TLS) en el puerto {args.port}")
 
 
     # ------------------------------------------------------------ Ctrl+C, SIGTERM (docker stop y docker restart)

@@ -35,7 +35,8 @@ services:
     container_name: wm_central
     depends_on:
       - broker
-    command: ["python", "wm_central.py", "5000", "broker:29092", "--web-port", "8080"]
+    command: ["python", "wm_central.py", "5000", "broker:29092", "--web-port", "8080",
+              "--cert", "/certs/cert.pem", "--key", "/certs/key.pem"]
     ports:
       - "5000:5000"              # sockets de los Monitores
       - "8080:8080"              # panel web -> http://localhost:8080
@@ -47,7 +48,25 @@ services:
     volumes:
       - central-data:/data       # la BD SQLite sobrevive a reinicios
       - ./WM_Central/operators.txt:/app/operators.txt:ro # lista de operadores
-      - ./WM_Central/stations.txt:/app/stations.txt:ro # lista de estaciones autorizadas
+      - ./certs:/certs:ro        # certificado TLS del socket 5000 (el mismo que el Registry)
+      # Release 2: ya no hay stations.txt; las WS autorizadas son las dadas
+      # de alta en WM_Registry (tabla registry de la misma BD)
+    restart: unless-stopped
+
+  # Registro de estaciones (Release 2): API REST sobre HTTPS
+  registry:
+    build: ./WM_Registry
+    container_name: wm_registry
+    ports:
+      - "8443:8443"              # https://<IP>:8443/api/stations
+    environment:
+      TZ: "Europe/Madrid"
+      WM_DB_PATH: /data/wm_central.db
+      REGISTRY_API_KEY: "${REGISTRY_API_KEY:?Define REGISTRY_API_KEY en .env}"
+      REGISTRY_TOKEN_TTL: "${REGISTRY_TOKEN_TTL:-3600}"
+    volumes:
+      - central-data:/data       # MISMA BD que CENTRAL (comparten la tabla registry)
+      - ./certs:/certs:ro        # cert.pem + key.pem generados con certs/generar_certs.sh
     restart: unless-stopped
 
 

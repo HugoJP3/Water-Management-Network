@@ -41,6 +41,11 @@ WATERING_START = "WATERING_START"
 WATERING_END = "WATERING_END"
 WATERING_STOP = "WATERING_STOP"        # parada desde CENTRAL o FO
 STOP_DENIED = "STOP_DENIED"            # parada no autorizada
+KEY_ISSUED = "KEY_ISSUED"              # clave simétrica nueva entregada a una WS
+KEY_REVOKED = "KEY_REVOKED"            # CENTRAL revoca la clave de una WS
+CRYPTO_ERROR = "CRYPTO_ERROR"          # mensajes no comprensibles (claves distintas)
+CRYPTO_OK = "CRYPTO_OK"                # las claves vuelven a coincidir
+TLS_FAIL = "TLS_FAIL"                  # handshake TLS fallido en el socket
 ERROR = "ERROR"
 
 _print_lock = threading.Lock()
