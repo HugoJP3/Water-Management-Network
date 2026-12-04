@@ -14,6 +14,8 @@ Esto permite probar la lógica sin Kafka (ver test_logic.py).
 
 Mensajes (texto con campos separados por '#'):
   fo-requests       FO -> Central   REQUEST#FO-12#WS-01#60
+                                    STOP_REQUEST#FO-12#WS-01  (parar SU riego)
+                                    LAST_SERVICE#FO-12
   fo-notifications  Central -> FO   NOTIFY#FO-12#WS-01#texto
                                     REPLY#FO-12#WS-01#ACCEPTED
                                     REPLY#FO-12#WS-01#DENIED#motivo
@@ -202,8 +204,43 @@ def check_stalled(now=None):
 
 
 # ---------------------------------------------------- mensajes de Kafka
+def handle_stop_request(op: str, ws_id: str):
+    """fo-requests: STOP_REQUEST#operario#estacion.
+
+    Un operario pide parar un riego. Solo se autoriza si ESE operario es
+    quien tiene el riego en curso en esa estación (cliente autorizado):
+    un FO no puede parar el riego de otro, ni uno de CENTRAL o manual.
+    Las respuestas van como NOTIFY (no REPLY) para que el FO no las confunda
+    con la respuesta a una petición de riego."""
+    log(f"Petición de PARADA: {op} -> {ws_id}")
+    if not is_valid_operator(op):
+        notify(op, ws_id, "Parada denegada: operario no registrado")
+        return
+    with _lock:
+        s = _sessions.get(ws_id)
+        propietario = s["operator"] if s else None
+    if propietario is None:
+        notify(op, ws_id, "Parada denegada: la estación no tiene ningún riego en curso")
+        return
+    if propietario != op:
+        notify(op, ws_id, "Parada denegada: ese riego no es tuyo")
+        log(f"{ws_id} -> {op} intentó parar un riego de {propietario}: DENEGADO")
+        return
+    notify(op, ws_id, "Parada autorizada. Enviando STOP a la estación")
+    # abort_session manda STOP a la WS y el SUMMARY final al operario
+    abort_session(ws_id, f"detenido por el operario {op}")
+
+
 def handle_request(fields):
-    """fo-requests: REQUEST#operario#estacion#segundos o LAST_SERVICE#operario."""
+    """fo-requests: REQUEST#operario#estacion#segundos, LAST_SERVICE#operario
+    o STOP_REQUEST#operario#estacion."""
+    if fields and fields[0] == "STOP_REQUEST":
+        if len(fields) == 3 and fields[1] and fields[2]:
+            handle_stop_request(fields[1], fields[2])
+        else:
+            log(f"Petición de parada mal formada ignorada: {fields}")
+        return
+
     if fields and fields[0] == "LAST_SERVICE" and len(fields) >= 2:
         op = fields[1]
         res = db.get_operator_summary(op)
@@ -345,6 +382,24 @@ def manual_start(ws_id: str, seconds: int = 60):
             _, motivo = db.can_water(w)
             log(f"{w} -> no se puede iniciar riego manual: {motivo}")
             resultados.append((w, False, motivo))
+    return resultados
+
+
+def stop_watering(ws_id: str):
+    """Detiene desde CENTRAL el riego en curso de una estación (o de todas
+    con 'ALL'), sea de un operario, de CENTRAL o manual. La estación NO
+    queda bloqueada: vuelve a DISPONIBLE.
+    Devuelve [(estacion, ok, motivo)] para que el panel lo muestre."""
+    resultados = []
+    for w in _targets(ws_id):
+        if abort_session(w, "detenido por CENTRAL"):
+            log(f"{w} -> riego DETENIDO desde CENTRAL")
+            resultados.append((w, True, ""))
+        elif ws_id != "ALL":
+            # Con ALL no listamos las que no regaban: sería ruido en el panel
+            resultados.append((w, False, "No hay ningún riego en curso"))
+    if ws_id == "ALL" and not resultados:
+        resultados.append(("ALL", False, "No hay ningún riego en curso"))
     return resultados
 
 

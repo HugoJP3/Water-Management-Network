@@ -353,7 +353,7 @@ class Engine:
 
     # --------------------------------------------------------------- MENÚ
     def menu(self):
-        ayuda = ("\n  [1] Iniciar riego manual      [2] Finalizar riego\n"
+        ayuda = ("\n  [1] Iniciar riego manual      [2] o [p] PARAR riego en curso\n"
                  "  [3] Simular / reparar avería  [4] Ver estado\n"
                  "  [h] Ayuda                     [0] Salir")
         print(ayuda)
@@ -387,8 +387,10 @@ class Engine:
                 if not ok:
                     print(f"No se puede regar: {motivo}")
 
-            elif opcion == "2":
-                if not self.terminar_riego("ENGINE"):
+            elif opcion in ("2", "p"):
+                # Parada local: cierra la electroválvula y publica END_WATERING;
+                # CENTRAL reenvía el resumen final al operario dueño del riego.
+                if not self.terminar_riego("PARADO_EN_ESTACION"):
                     print("No hay ningún riego en curso")
             elif opcion == "3":
                 self.alternar_averia()

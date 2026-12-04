@@ -10,6 +10,7 @@ Ejemplos:
 
 Todo va por KAFKA (este módulo no usa sockets):
     publica en  fo-requests       REQUEST#FO-12#WS-01#60
+                                  STOP_REQUEST#FO-12#WS-01   (parar MI riego)
     escucha en  fo-notifications  NOTIFY#FO-12#WS-01#texto
                                   REPLY#FO-12#WS-01#ACCEPTED   (o DENIED#motivo)
                                   SUMMARY#FO-12#WS-01#litros#segundos#motivo
@@ -128,6 +129,10 @@ class FieldOperator:
         self.ultimo_estado = time.time()
         self.central_caida = False
         self.fin_riego = {}
+        # Hilo que ejecuta la petición o el fichero en curso. Así el menú queda
+        # libre mientras se riega y el operario puede pedir la parada.
+        self.trabajo = None
+        self.cancelar_fichero = threading.Event()
 
     # ------------------------------------------- mensajes que llegan por Kafka
     def procesar_mensaje(self, tema, texto):
@@ -255,6 +260,34 @@ class FieldOperator:
             with self.cond:
                 self.peticion = None
 
+    # ----------------------------------------------------------- parar riego
+    def parar_riego(self, ws=None):
+        """Pide a CENTRAL que pare el riego de este operario. CENTRAL solo lo
+        acepta si el riego en esa estación es nuestro (cliente autorizado).
+        Si no se indica la estación, usa la de la petición en curso."""
+        with self.cond:
+            if self.central_caida:
+                log("Imposible conectar con WM_Central: no se puede pedir la parada")
+                return
+            p = self.peticion
+            if ws is None and p is not None and p["fase"] == "REGANDO":
+                ws = p["ws"]
+        if not ws:
+            print("No tienes ningún riego en curso en esta sesión")
+            return
+        log(f"Pidiendo a CENTRAL que pare el riego en {ws}...")
+        self.bus.publish(TOPIC_PETICIONES, SEP.join(["STOP_REQUEST", self.id, ws]))
+
+    def _en_segundo_plano(self, funcion, *args):
+        """Ejecuta una petición o un fichero en un hilo para no bloquear el menú.
+        Solo se permite un trabajo a la vez."""
+        if self.trabajo is not None and self.trabajo.is_alive():
+            print("Ya hay una petición o un fichero en curso (opción 5 para parar)")
+            return
+        self.cancelar_fichero.clear()
+        self.trabajo = threading.Thread(target=funcion, args=args, daemon=True)
+        self.trabajo.start()
+
     def consultar_ultimo_servicio(self):
         log("Consultando a CENTRAL el resultado del último servicio...")
         self.bus.publish(TOPIC_PETICIONES, f"LAST_SERVICE#{self.id}")
@@ -284,17 +317,19 @@ class FieldOperator:
         if not peticiones:
             print("El fichero no tiene peticiones")
             return
-        log(f"Ejecutando {len(peticiones)} peticiones de {ruta} (Ctrl+C para parar)")
-        try:
-            for i, (ws, segundos) in enumerate(peticiones, 1):
-                log(f"Petición {i} de {len(peticiones)}")
-                self.pedir_riego(ws, segundos)
-                if i < len(peticiones):
-                    log(f"Esperando {PAUSA_FICHERO} s antes de la siguiente...")
-                    time.sleep(PAUSA_FICHERO)
-        except KeyboardInterrupt:
-            log("Fichero interrumpido")
-            return
+        log(f"Ejecutando {len(peticiones)} peticiones de {ruta} (opción 5 para parar)")
+        for i, (ws, segundos) in enumerate(peticiones, 1):
+            if self.cancelar_fichero.is_set():
+                log("Fichero cancelado por el operario")
+                return
+            log(f"Petición {i} de {len(peticiones)}")
+            self.pedir_riego(ws, segundos)
+            if i < len(peticiones):
+                log(f"Esperando {PAUSA_FICHERO} s antes de la siguiente...")
+                # wait() en vez de sleep(): si se cancela, despierta al momento
+                if self.cancelar_fichero.wait(PAUSA_FICHERO):
+                    log("Fichero cancelado por el operario")
+                    return
         log("Fichero completado")
 
     # ------------------------------------------------------------- estaciones
@@ -316,6 +351,7 @@ class FieldOperator:
                  "  [2] Ejecutar fichero de peticiones\n"
                  "  [3] Ver estaciones\n"
                  "  [4] Ver último resultado de servicio\n"
+                 "  [5] Parar mi riego en curso\n"
                  "  [h] Ayuda    [0] Salir")
         print(ayuda)
         while True:
@@ -335,10 +371,25 @@ class FieldOperator:
                     print("Número no válido")
                     continue
                 if ws:
-                    self.pedir_riego(ws, segundos)
+                    self._en_segundo_plano(self.pedir_riego, ws, segundos)
             elif opcion == "2":
                 ruta = input(f"Fichero [{FICHERO_DEFECTO}]: ").strip() or FICHERO_DEFECTO
-                self.ejecutar_fichero(ruta)
+                self._en_segundo_plano(self.ejecutar_fichero, ruta)
+            elif opcion == "5":
+                with self.cond:
+                    p = self.peticion
+                    regando = p is not None and p["fase"] == "REGANDO"
+                if regando:
+                    self.parar_riego()
+                else:
+                    # p. ej. el FO se reinició con un riego suyo aún en marcha
+                    ws = input("Estación cuyo riego quieres parar (ej. WS-01): ").strip().upper()
+                    if ws:
+                        self.parar_riego(ws)
+                if self.trabajo is not None and self.trabajo.is_alive():
+                    resp = input("¿Cancelar también el resto del fichero? (s/N): ").strip().lower()
+                    if resp == "s":
+                        self.cancelar_fichero.set()
             elif opcion == "3":
                 self.mostrar_estaciones()
             elif opcion == "4":
@@ -367,7 +418,7 @@ class FieldOperator:
         time.sleep(0.5)
         self.consultar_ultimo_servicio()
         if fichero:
-            self.ejecutar_fichero(fichero)
+            self._en_segundo_plano(self.ejecutar_fichero, fichero)
         self.menu()
 
 

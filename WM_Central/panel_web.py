@@ -44,7 +44,7 @@ def _state() -> dict:
 def _run_command(cmd: dict):
     """Ejecuta una orden del panel. Devuelve (http_status, respuesta)."""
     action, ws = cmd.get("action"), cmd.get("ws")
-    if action not in ("start", "block", "activate"):
+    if action not in ("start", "stop", "block", "activate"):
         return 400, {"ok": False, "error": "Acción desconocida"}
     if not isinstance(ws, str) or not (ws == "ALL" or _ID_RE.match(ws)):
         return 400, {"ok": False, "error": "Estación inválida"}
@@ -59,6 +59,10 @@ def _run_command(cmd: dict):
         if not 1 <= seconds <= 3600:
             return 400, {"ok": False, "error": "Duración inválida (1-3600 s)"}
         results = logic.manual_start(ws, seconds)
+        return 200, {"ok": True, "results": [
+            {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
+    if action == "stop":
+        results = logic.stop_watering(ws)
         return 200, {"ok": True, "results": [
             {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
     if action == "block":
@@ -279,6 +283,7 @@ PAGE = r"""<!doctype html>
 <div class="bar" style="background:var(--panel); padding:12px; border-radius:10px; border:1px solid var(--panel-border);">
   <div class="bar-left">
     <button class="primary" id="bStart">▶ Iniciar Riego</button>
+    <button id="bStop" style="border-color:#38bdf8; color:#38bdf8;">⏹ Detener Riego</button>
     <button id="bBlock" style="border-color:#f87171; color:#f87171;">⛔ Bloquear WS</button>
     <button id="bAct" style="border-color:#4ade80; color:#4ade80;">✔ Activar WS</button>
     <label style="font-size:14px; color:var(--muted); cursor:pointer;"><input type="checkbox" id="all"> Aplicar a todas (ALL)</label>
@@ -503,6 +508,7 @@ async function command(action) {
 }
 
 document.getElementById("bStart").onclick = () => command("start");
+document.getElementById("bStop").onclick = () => command("stop");
 document.getElementById("bBlock").onclick = () => command("block");
 document.getElementById("bAct").onclick = () => command("activate");
 
