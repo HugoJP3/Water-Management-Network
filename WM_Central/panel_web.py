@@ -41,8 +41,9 @@ def _state() -> dict:
     }
 
 
-def _run_command(cmd: dict):
-    """Ejecuta una orden del panel. Devuelve (http_status, respuesta)."""
+def _run_command(cmd: dict, ip: str = ""):
+    """Ejecuta una orden del panel. Devuelve (http_status, respuesta).
+    ip = IP del navegador que da la orden (para la auditoría)."""
     action, ws = cmd.get("action"), cmd.get("ws")
     if action not in ("start", "stop", "block", "activate"):
         return 400, {"ok": False, "error": "Acción desconocida"}
@@ -58,17 +59,17 @@ def _run_command(cmd: dict):
             seconds = 0
         if not 1 <= seconds <= 3600:
             return 400, {"ok": False, "error": "Duración inválida (1-3600 s)"}
-        results = logic.manual_start(ws, seconds)
+        results = logic.manual_start(ws, seconds, "PANEL", ip)
         return 200, {"ok": True, "results": [
             {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
     if action == "stop":
-        results = logic.stop_watering(ws)
+        results = logic.stop_watering(ws, "PANEL", ip)
         return 200, {"ok": True, "results": [
             {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
     if action == "block":
-        logic.block_station(ws)
+        logic.block_station(ws, "PANEL", ip)
     else:
-        logic.activate_station(ws)
+        logic.activate_station(ws, "PANEL", ip)
     return 200, {"ok": True, "results": []}
 
 
@@ -141,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self._json(400, {"ok": False, "error": "Petición inválida"})
         try:
-            status, body = _run_command(cmd)
+            status, body = _run_command(cmd, self.client_address[0])
         except Exception:
             logic.log("ERROR en el panel (/api/command):\n" + traceback.format_exc())
             return self._json(500, {"ok": False, "error": "Error interno de CENTRAL (ver logs)"})

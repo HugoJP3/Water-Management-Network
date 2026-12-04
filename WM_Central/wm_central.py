@@ -2,7 +2,8 @@
 WM_Central - Sistema central de WaterManagement.
 
 Piezas:
-  - Servidor de sockets: atiende a los Monitores (REGISTER y STATUS).
+  - Servidor de sockets: atiende a los Monitores (AUTH con el token del
+    Registry y latidos STATUS).
   - Hilo consumidor de Kafka (kafka_io.py): peticiones de riego y telemetría.
   - Hilo de mantenimiento: libera riegos sin telemetría y publica la lista
     de estaciones para los operarios.
@@ -27,8 +28,10 @@ import socket
 import threading
 import traceback
 
+import audit as A
 import database as db
 import logic
+from audit import audit
 import panel_web
 import protocol as proto
 
@@ -43,7 +46,7 @@ _active_lock = threading.Lock()
 
 
 # ------------------------------------------------------------ lógica de STATUS
-def process_status(ws_id: str, state: str):
+def process_status(ws_id: str, state: str, ip: str = ""):
     """Procesa un latido STATUS#ws_id#OK|FUGA de una estación."""
     db.touch_station(ws_id)
     station = db.get_station(ws_id)
@@ -53,6 +56,7 @@ def process_status(ws_id: str, state: str):
         if not station["leak"]:
             db.set_leak(ws_id, True)
             log(f"{ws_id} -> FUGA detectada")
+            audit(A.LEAK, ws_id, ip, "Fuga/avería informada por el Monitor", "WARNING")
             # Si había un riego en curso: STOP a la estación + aviso al operario
             logic.abort_session(ws_id, "fuga detectada en la estación")
 
@@ -60,6 +64,7 @@ def process_status(ws_id: str, state: str):
         if station["leak"]:
             db.set_leak(ws_id, False)
             log(f"{ws_id} -> avería resuelta, vuelve a estar DISPONIBLE")
+            audit(A.LEAK_RESOLVED, ws_id, ip, "Avería resuelta, WS disponible")
 
     else:
         log(f"{ws_id} -> estado desconocido en STATUS: {state!r}")
@@ -77,21 +82,25 @@ def handle_monitor(conn: socket.socket, addr):
             log(f"{addr} -> handshake inválido, se cierra")
             return
 
-        # 2) El primer mensaje debe ser REGISTER#id#ubicacion
+        # 2) El primer mensaje debe ser AUTH#id#token (token que el Monitor
+        #    obtuvo al darse de alta en WM_Registry)
         fields = proto.unpack(proto.recv_message(conn))
-        if len(fields) != 3 or fields[0] != "REGISTER" or not fields[1] or not fields[2]:
+        if len(fields) != 3 or fields[0] != "AUTH" or not fields[1] or not fields[2]:
             proto.send_message(conn, proto.pack(
-                "ACK_REGISTER", "KO", "Mensaje de registro inválido"))
-            log(f"{addr} -> registro inválido: {fields}")
+                "ACK_AUTH", "KO", "Mensaje de autenticación inválido"))
+            log(f"{addr} -> autenticación mal formada: {fields[:2]}")
+            audit(A.AUTH_FAIL, "?", addr[0], "Mensaje de autenticación mal formado", "WARNING")
             return
-        _, ws_id, location = fields
+        _, auth_id, token = fields
 
-        # 2b) Validar que la estación esté registrada / autorizada en CENTRAL
-        if not is_authorized_station(ws_id):
-            proto.send_message(conn, proto.pack(
-                "ACK_REGISTER", "KO", "Estación no registrada o no autorizada en CENTRAL"))
-            log(f"{addr} -> Registro RECHAZADO para estación no autorizada: {ws_id}")
+        # 2b) Validar las credenciales contra la tabla del Registry
+        ok, info = db.check_token(auth_id, token)
+        if not ok:
+            proto.send_message(conn, proto.pack("ACK_AUTH", "KO", info))
+            log(f"{auth_id} -> autenticación RECHAZADA desde {addr[0]}: {info}")
+            audit(A.AUTH_FAIL, auth_id, addr[0], info, "WARNING")
             return
+        ws_id, location = auth_id, info
 
         # 3) Si ya había una conexión de esa estación, la nueva la sustituye
         with _active_lock:
@@ -105,16 +114,24 @@ def handle_monitor(conn: socket.socket, addr):
 
         # 4) Alta/reconexión en la BD y confirmación al Monitor
         db.register_station(ws_id, location)
-        proto.send_message(conn, proto.pack("ACK_REGISTER", "OK"))
-        log(f"{ws_id} -> registrada/conectada ({location}) desde {addr[0]}")
+        proto.send_message(conn, proto.pack("ACK_AUTH", "OK"))
+        log(f"{ws_id} -> autenticada/conectada ({location}) desde {addr[0]}")
+        audit(A.AUTH_OK, ws_id, addr[0], f"Autenticación correcta ({location})")
         logic.restore_session(ws_id)
         logic.sync_station(ws_id)        # si estaba bloqueada, se lo recordamos
 
         # 5) Bucle de latidos
         while True:
             fields = proto.unpack(proto.recv_message(conn))
+            # Si la estación se ha dado de baja en el Registry mientras estaba
+            # conectada, cortamos: deja de estar autorizada.
+            if db.get_registry(ws_id) is None:
+                log(f"{ws_id} -> dada de BAJA en WM_Registry: se cierra su conexión")
+                audit(A.WS_UNREGISTERED, ws_id, addr[0],
+                      "Baja en WM_Registry con la WS conectada", "WARNING")
+                break
             if len(fields) == 3 and fields[0] == "STATUS" and fields[1] == ws_id:
-                process_status(ws_id, fields[2])
+                process_status(ws_id, fields[2], addr[0])
             else:
                 log(f"{ws_id} -> mensaje no esperado: {fields}")
 
@@ -131,6 +148,8 @@ def handle_monitor(conn: socket.socket, addr):
             if es_vigente:
                 db.set_disconnected(ws_id)
                 log(f"{ws_id} -> DESCONECTADA")
+                audit(A.WS_DISCONNECTED, ws_id, addr[0],
+                      "Sin latidos del Monitor / conexión cerrada", "WARNING")
                 logic.abort_session(ws_id, "estación desconectada")
         try:
             conn.close()
@@ -154,27 +173,9 @@ def housekeeping(stop_event: threading.Event):
 
 
 # ------------------------------------------------------------------- arranque
-_authorized_stations = set()
-
-def load_authorized_stations(path: str = "stations.txt"):
-    """Carga estaciones autorizadas desde fichero si existe, o preconfigura WS-01..WS-20."""
-    global _authorized_stations
-    _authorized_stations = set()
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                ws_id, _, _ = line.partition(",")
-                _authorized_stations.add(ws_id.strip())
-        log(f"{len(_authorized_stations)} estaciones autorizadas cargadas desde {path}")
-    else:
-        # Por defecto se autorizan WS-01 hasta WS-20
-        _authorized_stations = {f"WS-{i:02d}" for i in range(1, 21)}
-
-def is_authorized_station(ws_id: str) -> bool:
-    return ws_id in _authorized_stations
+# Release 2: ya no hay lista de estaciones autorizadas en un fichero.
+# Una estación está autorizada si se ha dado de alta en WM_Registry
+# (tabla registry) y presenta un token válido (ver db.check_token).
 
 def load_operators(path: str = "operators.txt"):
     """Da de alta los operarios desde un fichero de texto (una línea por
@@ -214,8 +215,8 @@ def main():
     # Al arrancar: crear tablas y dejar todas las estaciones DESCONECTADAS
     db.init_db()
     load_operators()
-    load_authorized_stations()
-    log(f"Estaciones conocidas: {[(s['id'], s['status']) for s in db.list_stations()]}")
+    log(f"Estaciones dadas de alta en WM_Registry: "
+        f"{[(s['id'], s['status']) for s in db.list_stations()]}")
 
     stop_event = threading.Event()
 
