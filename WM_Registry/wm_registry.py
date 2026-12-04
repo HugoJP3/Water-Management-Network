@@ -47,10 +47,11 @@ import registry_db as db
 API_KEY = os.environ.get("REGISTRY_API_KEY", "")
 TOKEN_TTL = int(os.environ.get("REGISTRY_TOKEN_TTL", "3600"))
 
-# Ids tipo WS-01. Ubicación: texto corto sin '#' ni '|', que son los
-# separadores de nuestros mensajes de sockets y Kafka.
+# Ids tipo WS-01. Ubicación: solo letras (con tildes), números, espacios y
+# . , ' ( ) -   Así no puede llevar '#' ni '|' (separadores de nuestros
+# mensajes de sockets y Kafka) ni '<' '>' (evita inyectar HTML/JS en el panel).
 ID_RE = re.compile(r"^WS-\d{1,3}$")
-LOCATION_RE = re.compile(r"^[^#|]{1,60}$")
+LOCATION_RE = re.compile(r"^[\w .,'()\-]{1,60}$")
 
 app = Flask(__name__)
 app.json.ensure_ascii = False      # tildes legibles en el JSON (Postman, curl)
@@ -122,7 +123,7 @@ def alta():
     if not ID_RE.match(ws_id):
         return error(400, "Id inválido (formato WS-NN)")
     if not LOCATION_RE.match(location):
-        return error(400, "Ubicación inválida (1-60 caracteres, sin '#' ni '|')")
+        return error(400, "Ubicación inválida (1-60 letras, números, espacios o . , ' ( ) -)")
 
     token, token_hash, expires, expires_txt = nuevo_token()
     if not db.create_station(ws_id, location, token_hash, expires):
@@ -142,7 +143,7 @@ def renovar(ws_id):
     if location is not None:
         location = str(location).strip()
         if not LOCATION_RE.match(location):
-            return error(400, "Ubicación inválida (1-60 caracteres, sin '#' ni '|')")
+            return error(400, "Ubicación inválida (1-60 letras, números, espacios o . , ' ( ) -)")
     token, token_hash, expires, expires_txt = nuevo_token()
     if not db.renew_station(ws_id, location, token_hash, expires):
         audit("REGISTRY_RENEW_FAIL", ws_id, "No registrada", "WARNING")
