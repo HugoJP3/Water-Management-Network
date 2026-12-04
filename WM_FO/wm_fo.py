@@ -40,7 +40,6 @@ import time
 TOPIC_PETICIONES = "fo-requests"
 TOPIC_NOTIFICACIONES = "fo-notifications"
 TOPIC_ESTADOS = "ws-status"       # propuesta, ver arriba
-TOPIC_TELEMETRIA = "ws-telemetry"
 
 ESPERA_REPLY = 15       # segundos esperando que Central autorice o deniegue
 MARGEN_RESUMEN = 30     # segundos extra (sobre la duración) esperando el SUMMARY
@@ -96,7 +95,7 @@ class KafkaBus:
                 # TODAS las notificaciones y filtra por su id (si compartieran
                 # grupo, Kafka se las repartiría y a algunos no les llegarían).
                 self.consumer = KafkaConsumer(
-                    TOPIC_NOTIFICACIONES, TOPIC_ESTADOS, TOPIC_TELEMETRIA,
+                    TOPIC_NOTIFICACIONES, TOPIC_ESTADOS,
                     bootstrap_servers=self.bootstrap,
                     group_id=f"fo-{fo_id}-{int(time.time())}",
                     auto_offset_reset="latest",
@@ -158,17 +157,8 @@ class FieldOperator:
     def procesar_mensaje(self, tema, texto):
         if tema == TOPIC_ESTADOS:
             self._procesar_estado(texto)
-        elif tema == TOPIC_TELEMETRIA:
-            self._procesar_telemetria(texto)
         else:
             self._procesar_notificacion(texto)
-
-    def _procesar_telemetria(self, texto):
-        campos = texto.split(SEP)
-        if len(campos) >= 5 and campos[0] == "TELEMETRY" and campos[2] == self.id:
-            if time.time() - self.fin_riego.get(campos[1], 0) < 2:
-                return
-            log(f"[{campos[1]}] Regando: {campos[3]} L/min · {campos[4]} L acumulados")
 
     def hilo_vigilancia(self):
         while True:
@@ -208,7 +198,14 @@ class FieldOperator:
             return
         tipo, ws = campos[0], campos[2]
 
-        if tipo == "NOTIFY":
+        if tipo == "TELEMETRY":
+            # Release 2: ws-telemetry va cifrado con la clave de cada WS y el FO
+            # no la tiene; CENTRAL le reenvía aquí SOLO la de su riego:
+            #   TELEMETRY#FO-12#WS-01#<caudal>#<litros>
+            if len(campos) >= 5 and time.time() - self.fin_riego.get(ws, 0) >= 2:
+                log(f"[{ws}] Regando: {campos[3]} L/min · {campos[4]} L acumulados")
+
+        elif tipo == "NOTIFY":
             log(f"[{ws}] {SEP.join(campos[3:])}")
 
         elif tipo == "REPLY":
