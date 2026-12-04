@@ -436,3 +436,6 @@ __pycache__/
 .env
 test*.py
 *.pdf
+# Release 2: secretos que NUNCA se suben
+certs/*.pem
+credenciales/
