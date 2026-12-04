@@ -69,6 +69,38 @@ services:
       - ./certs:/certs:ro        # cert.pem + key.pem generados con certs/generar_certs.sh
     restart: unless-stopped
 
+  # API REST de CENTRAL (Release 2): la consumen el Front y WM_W.
+  # Proceso aparte: si se cae, CENTRAL y el riego siguen funcionando.
+  api_central:
+    build: ./API_Central
+    container_name: api_central
+    ports:
+      - "8444:8444"              # https://<IP>:8444/api/status
+    environment:
+      TZ: "Europe/Madrid"
+      WM_DB_PATH: /data/wm_central.db
+      WEATHER_API_KEY: "${WEATHER_API_KEY:?Define WEATHER_API_KEY en .env}"
+      PANEL_USER: "${PANEL_USER:-admin}"            # login de admin del Front (= panel)
+      PANEL_PASSWORD: "${PANEL_PASSWORD:?Define PANEL_PASSWORD en .env}"
+    volumes:
+      - central-data:/data       # MISMA BD que CENTRAL y Registry
+      - ./certs:/certs:ro
+    restart: unless-stopped
+
+  # Front web (Release 2): página pública que pide todo a API_Central
+  front:
+    build: ./Front
+    container_name: wm_front
+    ports:
+      - "8445:8445"              # https://<IP>:8445
+    environment:
+      TZ: "Europe/Madrid"
+      # Vacío: el navegador usa la misma IP que el Front y el puerto 8444
+      API_CENTRAL_URL: "${API_CENTRAL_URL:-}"
+    volumes:
+      - ./certs:/certs:ro
+    restart: unless-stopped
+
 
 volumes:
   central-data:

@@ -23,12 +23,15 @@ cd "$DIR" || exit 1
 if [ -f "$DIR/.env" ]; then
     EC2_PUBLIC_IP=$(grep -E '^EC2_PUBLIC_IP=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
     REGISTRY_API_KEY=$(grep -E '^REGISTRY_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    WEATHER_API_KEY=$(grep -E '^WEATHER_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    OPENWEATHER_API_KEY=$(grep -E '^OPENWEATHER_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
 fi
 
 EC2_PUBLIC_IP="${EC2_PUBLIC_IP:-localhost}"
 CENTRAL_PORT="5000"
 KAFKA_PORT="9092"
 REGISTRY_PORT="8443"
+API_PORT="8444"
 CRED_DIR="$DIR/credenciales"
 CERT_FILE="$DIR/certs/cert.pem"
 
@@ -56,6 +59,7 @@ mostrar_ayuda() {
     echo "  ws | WS          : Water Station completa (Monitor + Engine)"
     echo "  engine | e       : Solo Engine(s) de Water Station"
     echo "  monitor | m      : Solo Monitor(es) de Water Station"
+    echo "  w | clima        : WM_W, oficina meteorologica (una sola instancia)"
     echo "  status           : Muestra instancias actualmente en marcha"
     echo "  clean | stop     : Detiene y elimina los contenedores lanzados"
     echo "================================================================="
@@ -113,15 +117,15 @@ fi
 
 if [ "$1" == "clean" ] || [ "$1" == "stop" ]; then
     echo "Deteniendo contenedores creados..."
-    docker ps -a --filter "name=fo_" --filter "name=ws_" -q | xargs -r docker stop
-    docker ps -a --filter "name=fo_" --filter "name=ws_" -q | xargs -r docker rm
+    docker ps -a --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" -q | xargs -r docker stop
+    docker ps -a --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" -q | xargs -r docker rm
     echo "Listo."
     exit 0
 fi
 
 if [ "$1" == "status" ]; then
     echo "Contenedores de prueba activos:"
-    docker ps --filter "name=fo_" --filter "name=ws_" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+    docker ps --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
     exit 0
 fi
 
@@ -129,7 +133,7 @@ CANTIDAD=""
 TIPO=""
 TARGET_ID=""
 EXTRA=""
-TIPOS_VALIDOS="fo operario ws estacion engine e monitor m"
+TIPOS_VALIDOS="fo operario ws estacion engine e monitor m w clima weather"
 
 for arg in "$@"; do
     arg_lower=$(echo "$arg" | tr '[:upper:]' '[:lower:]')
@@ -292,6 +296,21 @@ case "$TIPO" in
             lanzar_terminal "[$WS_ID Monitor] :$PUERTO" "$CMD_MONITOR"
             sleep 0.3
         done
+        ;;
+
+    w|clima|weather)
+        # WM_W: una sola instancia. ciudades.txt se monta desde WM_W/ para
+        # poder editarlo en caliente (se relee cada 4 s, sin reiniciar nada).
+        if echo "$ACTIVOS" | grep -qx "wm_w"; then
+            echo "WM_W ya esta en marcha (contenedor wm_w)."
+        else
+            CERTVOL=""
+            [ -f "$CERT_FILE" ] && CERTVOL="-v \"$CERT_FILE:/app/certs/cert.pem:ro\""
+            CMD_W="docker run -it --rm --name wm_w -e WEATHER_API_KEY=$WEATHER_API_KEY -e OPENWEATHER_API_KEY=$OPENWEATHER_API_KEY -v \"$DIR/WM_W:/datos\" $CERTVOL wm_w --api https://$EC2_PUBLIC_IP:$API_PORT --ciudades /datos/ciudades.txt"
+            echo "-> Abriendo WM_W (API_Central https://$EC2_PUBLIC_IP:$API_PORT)..."
+            echo "   Ciudades editables en: $DIR/WM_W/ciudades.txt"
+            lanzar_terminal "[WM_W] Oficina meteorologica" "$CMD_W"
+        fi
         ;;
 
     *)
