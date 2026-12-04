@@ -9,8 +9,9 @@ Ejemplos:
     python wm_fo.py localhost:9092 FO-12 requests.txt     (ejecuta el fichero al arrancar)
 
 Todo va por KAFKA (este módulo no usa sockets):
-    publica en  fo-requests       REQUEST#FO-12#WS-01#60
-                                  STOP_REQUEST#FO-12#WS-01   (parar MI riego)
+    publica en  fo-requests       REQUEST#FO-12#WS-01#60#ip
+                                  STOP_REQUEST#FO-12#WS-01#ip   (parar MI riego)
+                                  (ip del operario, para la auditoría de CENTRAL)
     escucha en  fo-notifications  NOTIFY#FO-12#WS-01#texto
                                   REPLY#FO-12#WS-01#ACCEPTED   (o DENIED#motivo)
                                   SUMMARY#FO-12#WS-01#litros#segundos#motivo
@@ -31,6 +32,7 @@ Fichero de peticiones: una por línea, estación y segundos, por ejemplo
 """
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -47,6 +49,23 @@ CENTRAL_SILENCIO = 6
 FICHERO_DEFECTO = os.path.join(os.path.dirname(__file__), "requests.txt")
 
 SEP = "#"
+
+
+def detectar_ip(bootstrap):
+    """IP de este equipo, para la auditoría de CENTRAL (Kafka no dice quién
+    envía cada mensaje). Si el lanzador la pasa en FO_IP, se usa esa: dentro
+    de Docker la IP del contenedor (172.x) no identifica al PC.
+    Si no, se abre un socket UDP hacia el broker (UDP no envía nada al hacer
+    connect) y se mira qué IP local ha elegido el sistema para esa ruta."""
+    if os.environ.get("FO_IP"):
+        return os.environ["FO_IP"]
+    try:
+        host, puerto = bootstrap.rsplit(":", 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((host, int(puerto)))
+            return s.getsockname()[0]
+    except (OSError, ValueError):
+        return ""
 
 
 def log(texto):
@@ -120,6 +139,7 @@ class FieldOperator:
     def __init__(self, fo_id, bus):
         self.id = fo_id
         self.bus = bus
+        self.ip = detectar_ip(bus.bootstrap)
         # Condition = candado + "avisador": el hilo que pide el riego se duerme
         # esperando y el hilo de Kafka lo despierta cuando llega la respuesta.
         self.cond = threading.Condition()
@@ -238,7 +258,7 @@ class FieldOperator:
             self.peticion = {"ws": ws, "segundos": segundos, "fase": "REPLY",
                              "limite": time.time() + ESPERA_REPLY, "resultado": None}
         log(f"Pidiendo riego en {ws} durante {segundos} s...")
-        self.bus.publish(TOPIC_PETICIONES, SEP.join(["REQUEST", self.id, ws, str(segundos)]))
+        self.bus.publish(TOPIC_PETICIONES, SEP.join(["REQUEST", self.id, ws, str(segundos), self.ip]))
 
         try:
             with self.cond:
@@ -276,7 +296,7 @@ class FieldOperator:
             print("No tienes ningún riego en curso en esta sesión")
             return
         log(f"Pidiendo a CENTRAL que pare el riego en {ws}...")
-        self.bus.publish(TOPIC_PETICIONES, SEP.join(["STOP_REQUEST", self.id, ws]))
+        self.bus.publish(TOPIC_PETICIONES, SEP.join(["STOP_REQUEST", self.id, ws, self.ip]))
 
     def _en_segundo_plano(self, funcion, *args):
         """Ejecuta una petición o un fichero en un hilo para no bloquear el menú.
