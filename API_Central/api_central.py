@@ -238,7 +238,10 @@ def aviso_clima(ws_id):
         return error(404, f"La estación {ws_id} no está registrada")
     anterior = {w["ws_id"]: w for w in db.list_weather()}.get(ws_id)
     db.set_weather(ws_id, city, d["alert"], reason, temp)
-    cambio = anterior is None or bool(anterior["active"]) != d["alert"]
+    # Solo se audita si cambia: la primera vez que llega una WS sin alerta no
+    # es una «cancelación» (antes tampoco tenía alerta).
+    estaba_en_alerta = bool(anterior and anterior["active"])
+    cambio = estaba_en_alerta != d["alert"]
     if cambio:
         audit("WEATHER_ALERT" if d["alert"] else "WEATHER_CLEAR", "WM_W",
               f"{ws_id} ({city}): {reason or 'clima favorable'}"
