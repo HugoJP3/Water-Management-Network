@@ -17,9 +17,13 @@ Release 2 - antes de prestar servicio la estación debe:
      que el id, la ubicación y el token nunca viajan en claro. El Registry
      devuelve un TOKEN con caducidad, que se guarda en credenciales/<id>.json
      para no perderlo si el Monitor se reinicia.
-  2. Autenticarse en CENTRAL con ese token:  AUTH#WS-01#<token>
-     CENTRAL contesta ACK_AUTH#OK o ACK_AUTH#KO#motivo (no registrada,
-     token inválido o caducado...).
+  2. Autenticarse en CENTRAL con ese token por un SOCKET SEGURO (TLS):
+         AUTH#WS-01#<token>[#RENEW]
+     CENTRAL contesta ACK_AUTH#OK#<clave simétrica> o ACK_AUTH#KO#motivo
+     (no registrada, token inválido o caducado, claves revocadas...).
+  3. Pasa la clave simétrica a su Engine (KEY#<clave>) para que cifre todo
+     lo que manda por Kafka. Los latidos STATUS a CENTRAL también van
+     cifrados con esa clave (crypto.py, Fernet).
 
 Después hace lo mismo que en la Release 1, cada segundo:
   - Pregunta al Engine:  HEALTH  ->  OK / KO
@@ -40,6 +44,7 @@ import time
 import urllib.error
 import urllib.request
 
+import crypto
 import protocol
 
 INTERVALO = 1.0         # segundos entre comprobaciones
@@ -70,22 +75,29 @@ def leer_direccion(texto):
 
 
 # --------------------------------------------------------------------- CENTRAL
-def conectar_central(host, puerto, ws_id, token):
-    """Conecta con CENTRAL y se autentica con el token del Registry.
-    Devuelve el socket abierto. Lanza AutenticacionRechazada si CENTRAL dice
-    KO, o un error de red."""
-    sock = socket.create_connection((host, puerto), timeout=TIMEOUT_CENTRAL)
+def conectar_central(host, puerto, ws_id, token, ctx_tls, renew=False):
+    """Conecta con CENTRAL por TLS y se autentica con el token del Registry.
+    Devuelve (socket, clave simétrica). Lanza AutenticacionRechazada si
+    CENTRAL dice KO, o un error de red / TLS."""
+    raw = socket.create_connection((host, puerto), timeout=TIMEOUT_CENTRAL)
+    try:
+        # Socket seguro: todo lo que sigue (token y clave incluidos) va cifrado
+        sock = ctx_tls.wrap_socket(raw, server_hostname=host)
+    except Exception:
+        raw.close()
+        raise
     try:
         if not protocol.client_handshake(sock):
             raise protocol.ProtocolError("CENTRAL rechazó el ENQ")
-        protocol.send_message(sock, protocol.pack("AUTH", ws_id, token))
+        campos_auth = ["AUTH", ws_id, token] + (["RENEW"] if renew else [])
+        protocol.send_message(sock, protocol.pack(*campos_auth))
         campos = protocol.unpack(protocol.recv_message(sock))
     except Exception:
         sock.close()
         raise
 
-    if campos[0] == "ACK_AUTH" and len(campos) > 1 and campos[1] == "OK":
-        return sock
+    if campos[0] == "ACK_AUTH" and len(campos) > 2 and campos[1] == "OK":
+        return sock, campos[2]
     motivo = campos[2] if len(campos) > 2 else "sin motivo"
     protocol.close_connection(sock)
     raise AutenticacionRechazada(motivo)
@@ -101,7 +113,7 @@ def cerrar(sock):
 
 
 # ---------------------------------------------------------------------- ENGINE
-def esperar_engine(servidor, ws_id, pendiente=None):
+def esperar_engine(servidor, ws_id, pendiente=None, clave=None):
     """Espera (como mucho INTERVALO segundos) a que se conecte el Engine.
     Devuelve el socket del Engine ya identificado, o None si no hay nadie."""
     try:
@@ -118,6 +130,9 @@ def esperar_engine(servidor, ws_id, pendiente=None):
         respuesta = protocol.recv_message(conn)
         if respuesta == "OK":
             log(f"Engine conectado desde {addr[0]}:{addr[1]}")
+            # La clave antes que el PENDING: el Engine la necesita para cifrar
+            # el estado final del riego interrumpido.
+            enviar_clave(conn, clave)
             if pendiente is not None:
                 protocol.send_message(conn, protocol.pack("PENDING", *pendiente))
                 protocol.recv_message(conn)
@@ -129,6 +144,12 @@ def esperar_engine(servidor, ws_id, pendiente=None):
         log(f"Fallo al conectar el Engine: {e}")
     conn.close()
     return None
+
+
+def enviar_clave(conn, clave):
+    """KEY#<clave> al Engine (o KEY#- si ya no hay clave: revocada)."""
+    protocol.send_message(conn, protocol.pack("KEY", clave or "-"))
+    protocol.recv_message(conn)
 
 
 def comprobar_engine(conn, central_ok=True):
@@ -163,6 +184,9 @@ class Monitor:
         self.creds = self._cargar_credenciales()   # dict o None
         self.intentar_auth = self.creds is not None
         self.reautenticar = False      # el menú pide cerrar y volver a autenticar
+        self.renovar_clave = False     # la próxima AUTH lleva RENEW (opción [4])
+        self.clave = None              # clave simétrica recibida de CENTRAL
+        self.revocada = False          # CENTRAL ha revocado nuestras claves
         self.central_conectada = False
         self.estado_salud = "?"
         self.parar = threading.Event()
@@ -319,7 +343,9 @@ class Monitor:
         exp = creds.get("expires_epoch")
         if exp and time.time() > exp:
             print("AVISO: el token parece caducado; si CENTRAL lo rechaza, renuévalo con [2]")
-        log("Autenticando en CENTRAL con el token del Registry...")
+        log("Autenticando en CENTRAL con el token del Registry (y pidiendo clave)...")
+        with self.lock:
+            self.renovar_clave = True
         self._pedir_autenticacion()
 
     def mostrar_estado(self):
@@ -331,6 +357,10 @@ class Monitor:
         else:
             print("  Registro     : SIN credenciales (usa [1] alta o [2] renovar)")
         print(f"  WM_Central   : {'AUTENTICADA y conectada' if conectada else 'NO conectada'}")
+        with self.lock:
+            clave, revocada = self.clave, self.revocada
+        print(f"  Cifrado      : " + ("CLAVES REVOCADAS por CENTRAL (usa [4])" if revocada
+              else "clave simétrica recibida" if clave else "sin clave"))
         print(f"  Salud        : {salud}")
 
     # ------------------------------------------------- bucle de sockets (hilo)
@@ -350,6 +380,7 @@ class Monitor:
         central_avisada = False   # para no repetir el mensaje "sin CENTRAL" cada segundo
         riego_engine = None
         pendiente = None
+        clave_engine = None       # última clave que le hemos pasado al Engine
         host_c, puerto_c = self.central_addr
 
         try:
@@ -360,6 +391,7 @@ class Monitor:
                 with self.lock:
                     reautenticar, self.reautenticar = self.reautenticar, False
                     intentar, creds = self.intentar_auth, self.creds
+                    renew = self.renovar_clave
                 if reautenticar and central is not None:
                     cerrar(central)
                     central = None
@@ -367,14 +399,30 @@ class Monitor:
                 # 1. Asegurar la conexión con CENTRAL (autenticación incluida)
                 if central is None and intentar and creds is not None:
                     try:
-                        central = conectar_central(host_c, puerto_c, self.ws_id, creds["token"])
-                        log(f"AUTENTICADA en CENTRAL ({host_c}:{puerto_c})")
+                        central, clave = conectar_central(host_c, puerto_c, self.ws_id,
+                                                          creds["token"], self.ssl_ctx, renew)
+                        with self.lock:
+                            cambio = clave != self.clave
+                            self.clave, self.revocada, self.renovar_clave = clave, False, False
+                        log(f"AUTENTICADA en CENTRAL por TLS ({host_c}:{puerto_c})"
+                            + (". Clave simétrica nueva recibida" if cambio else ""))
                         central_avisada = False
                     except AutenticacionRechazada as e:
-                        log(f"CENTRAL rechazó la autenticación: {e}. "
-                            "Usa [2] para renovar credenciales o [1] para darte de alta.")
                         with self.lock:
                             self.intentar_auth = False
+                            self.renovar_clave = False
+                            if str(e).startswith("REVOCADA"):
+                                self.revocada, self.clave = True, None
+                        if str(e).startswith("REVOCADA"):
+                            log("CENTRAL ha REVOCADO las claves de esta estación: queda "
+                                "FUERA DE SERVICIO. Usa [4] para autenticarte y obtener claves nuevas.")
+                        else:
+                            log(f"CENTRAL rechazó la autenticación: {e}. "
+                                "Usa [2] para renovar credenciales o [1] para darte de alta.")
+                    except ssl.SSLError as e:
+                        if not central_avisada:
+                            log(f"Imposible conectar con WM_Central: fallo TLS ({e})")
+                            central_avisada = True
                     except ERRORES_RED as e:
                         if not central_avisada:
                             log(f"Imposible conectar con WM_Central ({e}). "
@@ -382,10 +430,22 @@ class Monitor:
                             central_avisada = True
 
                 # 2. Asegurar la conexión con el Engine
+                with self.lock:
+                    clave_actual = self.clave
                 if engine is None:
-                    engine = esperar_engine(servidor, self.ws_id, pendiente)  # hasta 1 s
+                    engine = esperar_engine(servidor, self.ws_id, pendiente, clave_actual)  # hasta 1 s
                     if engine is not None:
                         pendiente = None
+                        clave_engine = clave_actual
+                elif clave_actual != clave_engine:
+                    # Clave nueva (o revocada): se la pasamos al Engine
+                    try:
+                        enviar_clave(engine, clave_actual)
+                        clave_engine = clave_actual
+                        log("Clave simétrica entregada al Engine" if clave_actual
+                            else "Clave retirada al Engine (revocada)")
+                    except ERRORES_RED:
+                        pass        # el HEALTH de abajo detectará la caída
 
                 # 3. Estado de salud
                 if engine is None:
@@ -415,9 +475,14 @@ class Monitor:
                     estado_anterior = estado
 
                 # 4. Informar a CENTRAL
+                if central is not None and clave_actual is None:
+                    cerrar(central)         # sin clave no podemos hablar cifrado
+                    central = None
                 if central is not None:
                     try:
-                        protocol.send_message(central, protocol.pack("STATUS", self.ws_id, estado))
+                        # Latido CIFRADO con la clave simétrica de esta WS
+                        protocol.send_message(central, crypto.encrypt(
+                            clave_actual, protocol.pack("STATUS", self.ws_id, estado)))
                     except ERRORES_RED as e:
                         log(f"Se perdió la conexión con WM_Central ({e})")
                         cerrar(central)
