@@ -1,3 +1,0 @@
-# Ciudad de cada WS para WM_W (formato WS-01=Ciudad).
-# Las WS que no aparecen usan la localizacion con la que se dieron de alta.
-# Se puede editar con WM_W en marcha: se relee cada 4 segundos.

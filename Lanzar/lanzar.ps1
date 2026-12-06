@@ -28,9 +28,6 @@ Set-Location $ProjectRoot
 # ------------------------------------------------------------------------------
 $envFile = Join-Path $ProjectRoot ".env"
 $EC2_PUBLIC_IP = "localhost"
-$REGISTRY_API_KEY = ""
-$WEATHER_API_KEY = ""
-$OPENWEATHER_API_KEY = ""
 
 if (Test-Path $envFile) {
     Get-Content $envFile | ForEach-Object {
@@ -38,15 +35,6 @@ if (Test-Path $envFile) {
         if ($line -match "^EC2_PUBLIC_IP=(.*)$") {
             $val = $matches[1].Trim().Trim('"').Trim("'")
             if ($val) { $EC2_PUBLIC_IP = $val }
-        }
-        if ($line -match "^REGISTRY_API_KEY=(.*)$") {
-            $REGISTRY_API_KEY = $matches[1].Trim().Trim('"').Trim("'")
-        }
-        if ($line -match "^WEATHER_API_KEY=(.*)$") {
-            $WEATHER_API_KEY = $matches[1].Trim().Trim('"').Trim("'")
-        }
-        if ($line -match "^OPENWEATHER_API_KEY=(.*)$") {
-            $OPENWEATHER_API_KEY = $matches[1].Trim().Trim('"').Trim("'")
         }
     }
 }
@@ -57,22 +45,6 @@ if ($env:EC2_PUBLIC_IP) {
 
 $CENTRAL_PORT = 5000
 $KAFKA_PORT = 9092
-$REGISTRY_PORT = 8443
-$API_PORT = 8444
-
-# IP de este PC vista hacia el servidor (para la auditoría de los FO).
-# Un socket UDP "conectado" no envía nada: solo pregunta al sistema qué IP
-# local usaría para llegar al servidor.
-$LOCAL_IP = ""
-try {
-    $udp = New-Object System.Net.Sockets.UdpClient
-    $udp.Connect($EC2_PUBLIC_IP, $KAFKA_PORT)
-    $LOCAL_IP = $udp.Client.LocalEndPoint.Address.ToString()
-    $udp.Close()
-} catch { }
-
-$credDir = Join-Path $ProjectRoot "credenciales"
-$certFile = Join-Path $ProjectRoot "certs\cert.pem"
 $PUERTO_BASE_WS = 6000
 
 # ------------------------------------------------------------------------------
@@ -90,7 +62,6 @@ function Mostrar-Ayuda {
     Write-Host "  ws | WS          : Water Station completa (Monitor + Engine en terminales separadas)"
     Write-Host "  engine | e       : Solo Engine(s) de Water Station"
     Write-Host "  monitor | m      : Solo Monitor(es) de Water Station"
-    Write-Host "  w | clima        : WM_W, oficina meteorologica (una sola instancia)"
     Write-Host "  status | info    : Muestra que estaciones y operarios estan corriendo"
     Write-Host "  clean | stop     : Detiene y elimina todos los contenedores lanzados"
     Write-Host ""
@@ -113,8 +84,6 @@ function Mostrar-Ayuda {
     Write-Host "  IP Servidor (EC2 / Local) : $EC2_PUBLIC_IP"
     Write-Host "  Kafka                     : $EC2_PUBLIC_IP`:$KAFKA_PORT"
     Write-Host "  Central Sockets           : $EC2_PUBLIC_IP`:$CENTRAL_PORT"
-    Write-Host "  WM_Registry (HTTPS)       : $EC2_PUBLIC_IP`:$REGISTRY_PORT"
-    Write-Host "  API_Central (HTTPS)       : $EC2_PUBLIC_IP`:$API_PORT"
     Write-Host "=================================================================" -ForegroundColor Cyan
 }
 
@@ -160,21 +129,6 @@ function Obtener-Ubicacion([string]$id) {
     return "Alicante"
 }
 
-# Comando docker del Monitor (Release 2: Registry, API key, credenciales y certificado)
-function Construir-ArgsMonitor([string]$nameM, [int]$puerto, [string]$wsId, [string]$ubicacion) {
-    if (-not (Test-Path $credDir)) { New-Item -ItemType Directory -Force $credDir | Out-Null }
-    $a = @("docker", "run", "-it", "--rm", "--name", $nameM,
-           "-p", "${puerto}:${puerto}",
-           "-e", "REGISTRY_API_KEY=$REGISTRY_API_KEY",
-           "-v", "${credDir}:/app/credenciales")
-    if (Test-Path $certFile) {
-        $a += @("-v", "${certFile}:/app/certs/cert.pem:ro")
-    }
-    $a += @("wm_ws_m", "$puerto", "${EC2_PUBLIC_IP}:${CENTRAL_PORT}", $wsId, $ubicacion,
-            "--registry", "${EC2_PUBLIC_IP}:${REGISTRY_PORT}")
-    return ,$a
-}
-
 # ------------------------------------------------------------------------------
 # Lanzador de terminal 100% inmune a rutas con espacios o caracteres especiales
 # ------------------------------------------------------------------------------
@@ -213,7 +167,7 @@ if (`$LASTEXITCODE -ne 0) {
 if ($Arg1 -in @("clean", "stop")) {
     Write-Host "Deteniendo y eliminando contenedores fo_* y ws_*..." -ForegroundColor Yellow
     $activos = Obtener-ContenedoresActivos
-    $objetivos = $activos | Where-Object { $_ -match "^(fo_\d+|ws_m_\d+|ws_e_\d+|wm_w)$" }
+    $objetivos = $activos | Where-Object { $_ -match "^(fo_\d+|ws_m_\d+|ws_e_\d+)$" }
     if ($objetivos) {
         foreach ($c in $objetivos) {
             Write-Host "  -> Deteniendo $c..." -ForegroundColor Gray
@@ -233,7 +187,6 @@ if ($Arg1 -in @("status", "info")) {
     $fos = $activos | Where-Object { $_ -match "^fo_(\d+)$" } | Sort-Object
     $wsm = $activos | Where-Object { $_ -match "^ws_m_(\d+)$" } | Sort-Object
     $wse = $activos | Where-Object { $_ -match "^ws_e_(\d+)$" } | Sort-Object
-    $wmw = $activos | Where-Object { $_ -eq "wm_w" }
 
     Write-Host "Field Operators activos ($($fos.Count)): " -NoNewline -ForegroundColor Yellow
     if ($fos) { Write-Host ($fos -join ", ") -ForegroundColor White } else { Write-Host "Ninguno" -ForegroundColor Gray }
@@ -243,9 +196,6 @@ if ($Arg1 -in @("status", "info")) {
 
     Write-Host "Water Station Engines   ($($wse.Count)): " -NoNewline -ForegroundColor Yellow
     if ($wse) { Write-Host ($wse -join ", ") -ForegroundColor White } else { Write-Host "Ninguno" -ForegroundColor Gray }
-
-    Write-Host "Oficina meteorologica WM_W : " -NoNewline -ForegroundColor Yellow
-    if ($wmw) { Write-Host "en marcha" -ForegroundColor White } else { Write-Host "parada" -ForegroundColor Gray }
     exit 0
 }
 
@@ -263,7 +213,7 @@ $TargetId = $null
 $Extra = ""
 $CantidadDetectada = $false
 
-$tiposValidos = @("fo", "operario", "ws", "estacion", "engine", "e", "monitor", "m", "w", "clima", "weather")
+$tiposValidos = @("fo", "operario", "ws", "estacion", "engine", "e", "monitor", "m")
 
 $allArgs = @()
 if ($Arg1) { $allArgs += $Arg1 }
@@ -359,7 +309,7 @@ switch ($Tipo) {
             $foId = "FO-{0:D2}" -f $num
             $contName = "fo_{0:D2}" -f $num
 
-            $argsList = @("docker", "run", "-it", "--rm", "--name", $contName, "-e", "FO_IP=$LOCAL_IP")
+            $argsList = @("docker", "run", "-it", "--rm", "--name", $contName)
             if (Test-Path $peticionesDir) {
                 $argsList += @("-v", "${peticionesDir}:/app/peticiones")
             }
@@ -401,7 +351,16 @@ switch ($Tipo) {
 
             $ubicacion = if ($Extra -and ($TargetId -or $Cantidad -eq 1)) { $Extra } else { Obtener-Ubicacion $wsId }
 
-            $cmdArgsM = Construir-ArgsMonitor $nameM $puerto $wsId $ubicacion
+            $cmdArgsM = @(
+                "docker", "run", "-it", "--rm",
+                "--name", $nameM,
+                "-p", "${puerto}:${puerto}",
+                "wm_ws_m",
+                "$puerto",
+                "${EC2_PUBLIC_IP}:${CENTRAL_PORT}",
+                $wsId,
+                $ubicacion
+            )
 
             $cmdArgsE = @(
                 "docker", "run", "-it", "--rm",
@@ -501,33 +460,20 @@ switch ($Tipo) {
             $nameM = "ws_m_{0:D2}" -f $num
             $ubicacion = if ($Extra -and ($TargetId -or $Cantidad -eq 1)) { $Extra } else { Obtener-Ubicacion $wsId }
 
-            $cmdArgsM = Construir-ArgsMonitor $nameM $puerto $wsId $ubicacion
+            $cmdArgsM = @(
+                "docker", "run", "-it", "--rm",
+                "--name", $nameM,
+                "-p", "${puerto}:${puerto}",
+                "wm_ws_m",
+                "$puerto",
+                "${EC2_PUBLIC_IP}:${CENTRAL_PORT}",
+                $wsId,
+                $ubicacion
+            )
             Write-Host "-> Abriendo Monitor $wsId ($ubicacion) en puerto :$puerto..." -ForegroundColor Yellow
             Abrir-Terminal "[$wsId Monitor] :$puerto" $cmdArgsM
             Start-Sleep -Milliseconds 300
         }
-    }
-
-    { $_ -in @("w", "clima", "weather") } {
-        # WM_W: una sola instancia. ciudades.txt se monta desde WM_W\ para
-        # poder editarlo en caliente (se relee cada 4 s, sin reiniciar nada).
-        if ("wm_w" -in $activos) {
-            Write-Host "WM_W ya esta en marcha (contenedor wm_w)." -ForegroundColor Yellow
-            break
-        }
-        $datosW = Join-Path $ProjectRoot "WM_W"
-        $argsW = @("docker", "run", "-it", "--rm", "--name", "wm_w",
-                   "-e", "WEATHER_API_KEY=$WEATHER_API_KEY",
-                   "-e", "OPENWEATHER_API_KEY=$OPENWEATHER_API_KEY",
-                   "-v", "${datosW}:/datos")
-        if (Test-Path $certFile) {
-            $argsW += @("-v", "${certFile}:/app/certs/cert.pem:ro")
-        }
-        $argsW += @("wm_w", "--api", "https://${EC2_PUBLIC_IP}:${API_PORT}",
-                    "--ciudades", "/datos/ciudades.txt")
-        Write-Host "-> Abriendo WM_W (API_Central https://${EC2_PUBLIC_IP}:${API_PORT})..." -ForegroundColor Yellow
-        Write-Host "   Ciudades editables en: $datosW\ciudades.txt" -ForegroundColor Gray
-        Abrir-Terminal "[WM_W] Oficina meteorologica" $argsW
     }
 
     Default {

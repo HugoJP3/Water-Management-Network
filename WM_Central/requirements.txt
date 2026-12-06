@@ -1,3 +1,2 @@
 confluent-kafka
 tzdata
-cryptography

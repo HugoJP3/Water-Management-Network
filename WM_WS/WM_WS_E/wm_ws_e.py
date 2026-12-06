@@ -24,38 +24,24 @@ Estado de la estación (se calcula a partir de tres cosas):
     riego      -> REGANDO
     nada       -> DISPONIBLE
 
-Release 2 - cifrado simétrico (crypto.py, Fernet):
-  - El Monitor le pasa la clave de la estación por el socket local: KEY#<clave>
-    (KEY#- si CENTRAL la ha revocado).
-  - Todo lo que el Engine publica en ws-telemetry va CIFRADO en un sobre
-        WS-01#<cifrado>
-    y las órdenes de CENTRAL en ws-commands llegan igual: solo se aceptan las
-    que se pueden descifrar con nuestra clave.
-  - Cada 3 s publica un latido cifrado ALIVE para que CENTRAL detecte al
-    momento si las claves no coinciden (aunque no se esté regando).
-  - Opción [5]: simular una clave incorrecta en ESTE extremo (prueba de la
-    guía de corrección: incidencia en Engine, CENTRAL y Front; se recupera
-    al restaurarla).
-
-Los ficheros protocol.py, crypto.py y wm_ws_e.py deben estar en la misma carpeta.
+Los ficheros protocol.py y wm_ws_e.py deben estar en la misma carpeta.
 """
 import random
 import socket
-from collections import deque
 import sys
 import threading
 import time
 
-import crypto
 import protocol
 
 TOPIC_COMANDOS = "ws-commands"
 TOPIC_TELEMETRIA = "ws-telemetry"
+TOPIC_PETICIONES = "fo-requests"
+TOPIC_NOTIFICACIONES = "fo-notifications"
 
 CAUDAL_MIN = 4.5   # L/min, el caudal simulado varía entre estos dos valores
 CAUDAL_MAX = 6.0
 DURACION_MANUAL = 60   # segundos por defecto del riego manual
-INTERVALO_ALIVE = 3    # segundos entre latidos cifrados a CENTRAL
 
 ERRORES_RED = (ConnectionError, protocol.ProtocolError, OSError)
 
@@ -88,7 +74,7 @@ class KafkaBus:
                 # recibe TODAS las órdenes (si compartieran grupo, se las repartirían)
                 # y al reiniciar no recibe órdenes antiguas.
                 self.consumer = KafkaConsumer(
-                    TOPIC_COMANDOS,
+                    TOPIC_COMANDOS, TOPIC_NOTIFICACIONES,
                     bootstrap_servers=self.bootstrap,
                     group_id=f"engine-{ws_id}-{int(time.time())}",
                     auto_offset_reset="latest",
@@ -141,93 +127,10 @@ class Engine:
         self.monitor_conectado = False  # True cuando el socket con el Monitor está activo
         self.central_ok = False
         self.bus_listo = threading.Event()
-        # --- cifrado ---
-        self.clave = None              # clave simétrica (la da el Monitor)
-        self.clave_falsa = None        # != None -> simulando clave incorrecta
-        self.incidencia_cifrado = False
-        self.avisado_sin_clave = False
-        # Alerta climática (WM_W -> CENTRAL): no se admiten riegos nuevos;
-        # el que esté en curso termina con normalidad.
-        self.alerta_clima = False
-        # Mensajes IMPORTANTES (fin de riego, rechazos) que no se han podido
-        # enviar aún (sin Kafka o sin clave): se envían en cuanto se pueda.
-        # Así no se pierde ninguna transacción.
-        self.cola_importantes = []
-        # Órdenes llegadas antes de tener clave (p. ej. el BLOCK que CENTRAL
-        # reenvía nada más autenticarse): se reintentan al recibir la clave.
-        self.ordenes_sin_clave = deque(maxlen=20)
+        self.pendiente_kafka = None
         self.averia = False       # avería simulada (tecla)
         self.bloqueada = False    # puesta fuera de servicio por CENTRAL
         self.riego = None         # None, o dict con los datos del riego en curso
-
-    # ------------------------------------------------------------ cifrado
-    def _clave_en_uso(self):
-        with self.lock:
-            return self.clave_falsa or self.clave
-
-    def publicar(self, mensaje, importante=False):
-        """Publica en ws-telemetry CIFRADO con la clave de la estación.
-        No llamar con self.lock cogido (publicar en Kafka puede tardar)."""
-        clave = self._clave_en_uso()
-        if clave is None or not self.bus_listo.is_set():
-            if importante:
-                with self.lock:
-                    self.cola_importantes.append(mensaje)
-                log("Mensaje guardado: se enviará a CENTRAL cuando haya clave y conexión")
-            elif clave is None and not self.avisado_sin_clave:
-                self.avisado_sin_clave = True
-                log("Sin clave de cifrado: no se puede hablar con CENTRAL")
-            return False
-        self.avisado_sin_clave = False
-        ok, _ = self.bus.publish(TOPIC_TELEMETRIA, crypto.wrap(self.ws_id, clave, mensaje))
-        if not ok and importante:
-            with self.lock:
-                self.cola_importantes.append(mensaje)
-        return ok
-
-    def _vaciar_pendientes(self):
-        """Reenvía lo pendiente cuando ya hay clave y Kafka."""
-        if self._clave_en_uso() is None or not self.bus_listo.is_set():
-            return
-        with self.lock:
-            cola, self.cola_importantes = self.cola_importantes, []
-            ordenes = list(self.ordenes_sin_clave)
-            self.ordenes_sin_clave.clear()
-        for m in cola:
-            self.publicar(m, importante=True)
-        for env in ordenes:
-            self.procesar_comando(env)
-
-    def nueva_clave(self, clave):
-        """El Monitor nos pasa la clave (o '-' si CENTRAL la ha revocado)."""
-        clave = None if clave in ("", "-") else clave
-        with self.lock:
-            cambio = clave != self.clave
-            self.clave = clave
-        if not cambio:
-            return
-        if clave:
-            log("Clave simétrica recibida del Monitor: comunicación cifrada con CENTRAL")
-            self._vaciar_pendientes()
-        else:
-            log("CENTRAL ha REVOCADO las claves: estación FUERA DE SERVICIO "
-                "hasta que el Monitor se vuelva a autenticar")
-
-    def alternar_clave_falsa(self):
-        """Prueba de la guía: cambiar la clave solo en este extremo."""
-        with self.lock:
-            if self.clave_falsa is None:
-                self.clave_falsa = crypto.generate_key()
-                activa = True
-            else:
-                self.clave_falsa = None
-                activa = False
-        if activa:
-            log("SIMULACIÓN: el Engine usa ahora una clave INCORRECTA "
-                "(CENTRAL no entenderá sus mensajes ni él los de CENTRAL)")
-        else:
-            log("Clave correcta restaurada")
-            self._vaciar_pendientes()
 
     # ------------------------------------------------------------- estado
     def estado(self):
@@ -238,24 +141,9 @@ class Engine:
                 return "FUGA"
             if self.bloqueada:
                 return "FUERA DE SERVICIO"
-            if self.clave is None:
-                return "FUERA DE SERVICIO (sin clave de cifrado)"
             if self.riego is not None:
-                return ("REGANDO (alerta climática: al terminar quedará fuera de servicio)"
-                        if self.alerta_clima else "REGANDO")
-            if self.alerta_clima:
-                return "FUERA DE SERVICIO (alerta climática)"
+                return "REGANDO"
             return "DISPONIBLE"
-
-    def estado_cifrado(self):
-        with self.lock:
-            if self.clave is None:
-                return "sin clave"
-            if self.clave_falsa:
-                return "SIMULANDO CLAVE INCORRECTA"
-            if self.incidencia_cifrado:
-                return "mensajes con WM_Central NO comprensibles"
-            return "OK (Fernet)"
 
     def salud(self):
         """Lo que contestamos a HEALTH."""
@@ -277,8 +165,6 @@ class Engine:
                 return False, "la estación tiene una avería"
             if self.bloqueada:
                 return False, "la estación está fuera de servicio"
-            if self.alerta_clima:
-                return False, "alerta climática: la estación está fuera de servicio"
             if self.riego is not None:
                 return False, "ya está regando"
             if operario == "MANUAL" and not self.central_ok:
@@ -301,7 +187,7 @@ class Engine:
             mensaje = protocol.pack("END_WATERING", self.ws_id,
                                     f"{r['litros']:.1f}", f"{duracion:.0f}", motivo,
                                     r["operario"])
-        self.publicar(mensaje, importante=True)
+        self.bus.publish(TOPIC_TELEMETRIA, mensaje)
         log(f"RIEGO TERMINADO ({motivo}): {r['litros']:.1f} L en {duracion:.0f} s "
             f"(electroválvula CERRADA)")
         return True
@@ -317,43 +203,28 @@ class Engine:
             log("Avería reparada: vuelvo a contestar OK al Monitor")
 
     # -------------------------------------------- órdenes de CENTRAL (Kafka)
-    def procesar_comando(self, sobre):
-        """Órdenes de CENTRAL por ws-commands, CIFRADAS:  WS-01#<cifrado>
-        Dentro: START#WS-01#FO-12#60 | STOP#WS-01 | BLOCK#WS-01 | ACTIVATE#WS-01
-                | WEATHER_STOP#WS-01 | WEATHER_OK#WS-01 (alertas climáticas)
-        (CENTRAL ya no manda ALL: cifra una orden para cada estación)."""
-        try:
-            destino, token = crypto.unwrap(sobre)
-        except crypto.CryptoError:
-            return
-        if destino != self.ws_id:
-            return   # no es para mí (ni siquiera intento descifrarlo)
-        clave = self._clave_en_uso()
-        if clave is None:
-            with self.lock:
-                self.ordenes_sin_clave.append(sobre)
-            return
-        try:
-            texto = crypto.decrypt(clave, token)
-        except crypto.CryptoError:
-            with self.lock:
-                nueva = not self.incidencia_cifrado
-                self.incidencia_cifrado = True
-            if nueva:
-                log("ERROR: Mensajes con WM_Central no comprensibles (clave de cifrado incorrecta)")
-            # Se lo decimos a CENTRAL (cifrado con nuestra clave: si ella
-            # tampoco lo entiende, también detectará la incidencia)
-            self.publicar(protocol.pack("CRYPTO_ERROR", self.ws_id))
-            return
-        with self.lock:
-            recuperada = self.incidencia_cifrado
-            self.incidencia_cifrado = False
-        if recuperada:
-            log("Comunicación cifrada con WM_Central RESTABLECIDA")
-
+    def procesar_comando(self, texto):
+        """START#WS-01#FO-12#60 | STOP#WS-01 | BLOCK#WS-01 | ACTIVATE#WS-01
+        (con ALL en lugar del id, va dirigido a todas las estaciones)."""
         campos = protocol.unpack(texto)
-        if len(campos) < 2 or campos[1] != self.ws_id:
+        
+        # Respuesta de CENTRAL a peticiones de riego manual: NOTIFY#ENGINE#WS-01#OK
+        if (campos[0] in ("NOTIFY", "REPLY", "SUMMARY") and len(campos) > 3
+            and campos[1] == "ENGINE" and campos[2] == self.ws_id):
+            if campos[0] == "NOTIFY" and len(campos) > 3:
+                log("CENTRAL: " + campos[3])
+            elif campos[0] == "REPLY" and len(campos) > 3:
+                log("CENTRAL: riego AUTORIZADO" if campos[3] == "ACCEPTED"
+                    else "CENTRAL: riego DENEGADO: " + " ".join(campos[4:]))
+            elif campos[0] == "SUMMARY" and len(campos) > 5:
+                log(f"CENTRAL: resumen {campos[3]} L en {campos[4]} s (motivo: {campos[5]})")
+            else:
+                log("CENTRAL " + " ".join(campos[3:]))
             return
+
+        #----------------------------------------- órdenes de CENTRAL (Kafka)
+        if len(campos) < 2 or campos[1] not in (self.ws_id, "ALL"):
+            return   # no es para mí
         orden = campos[0]
         log(f"Orden de CENTRAL: {texto}")
 
@@ -366,8 +237,8 @@ class Engine:
             ok, motivo = self.iniciar_riego(campos[2], segundos)
             if not ok:
                 log(f"No puedo iniciar el riego: {motivo}")
-                self.publicar(protocol.pack("REJECTED", self.ws_id, campos[2], motivo),
-                              importante=True)
+                self.bus.publish(TOPIC_TELEMETRIA,
+                                 protocol.pack("REJECTED", self.ws_id, campos[2], motivo))
         elif orden == "STOP":
             self.terminar_riego("STOP")
         elif orden == "BLOCK":
@@ -379,18 +250,6 @@ class Engine:
             with self.lock:
                 self.bloqueada = False
             log("Estación ACTIVADA por orden de CENTRAL")
-        elif orden == "WEATHER_STOP":
-            # NO se corta el riego en curso: termina con normalidad
-            with self.lock:
-                self.alerta_clima = True
-                regando = self.riego is not None
-            log("ALERTA CLIMÁTICA (helada o lluvia): "
-                + ("el riego en curso terminará con normalidad y después la estación "
-                   "quedará FUERA DE SERVICIO" if regando else "estación FUERA DE SERVICIO"))
-        elif orden == "WEATHER_OK":
-            with self.lock:
-                self.alerta_clima = False
-            log("Clima favorable: alerta climática cancelada, estación RESTAURADA")
         else:
             log(f"Orden desconocida: {texto}")
 
@@ -430,9 +289,6 @@ class Engine:
                         if len(campos) > 1:
                             self._actualizar_central(campos[1] == "CENTRAL_OK")
                         protocol.send_message(sock, self.salud())
-                    elif campos[0] == "KEY" and len(campos) >= 2:
-                        protocol.send_message(sock, "OK")
-                        self.nueva_clave(campos[1])
                     elif campos[0] == "PENDING" and len(campos) >= 4:
                         protocol.send_message(sock, "OK")
                         self._riego_recuperado(campos[1], campos[2], campos[3])
@@ -455,7 +311,10 @@ class Engine:
                                 "CAIDA_ENGINE", operario)
         log(f"Riego anterior interrumpido por la caída del Engine ({operario}): "
             f"{litros} L en {segundos} s. Se envía el estado final a CENTRAL")
-        self.publicar(mensaje, importante=True)
+        if self.bus_listo.is_set():
+            self.bus.publish(TOPIC_TELEMETRIA, mensaje)
+        else:
+            self.pendiente_kafka = mensaje
 
     def _actualizar_central(self, ok):
         with self.lock:
@@ -487,25 +346,15 @@ class Engine:
                                         f"{ahora - r['inicio']:.0f}")
                 caducado = (ahora - r["inicio"]) >= r["limite"]
                 resumen = f"Regando ({r['operario']}): {caudal:.1f} L/min, {r['litros']:.1f} L"
-            self.publicar(mensaje)
+            self.bus.publish(TOPIC_TELEMETRIA, mensaje)
             log(resumen)
             if caducado:
                 self.terminar_riego("TIEMPO")
-
-    def hilo_alive(self):
-        """Latido cifrado: CENTRAL comprueba con él que las claves coinciden."""
-        while True:
-            time.sleep(INTERVALO_ALIVE)
-            with self.lock:
-                conectado = self.monitor_conectado
-            if conectado and self._clave_en_uso():
-                self.publicar(protocol.pack("ALIVE", self.ws_id))
 
     # --------------------------------------------------------------- MENÚ
     def menu(self):
         ayuda = ("\n  [1] Iniciar riego manual      [2] o [p] PARAR riego en curso\n"
                  "  [3] Simular / reparar avería  [4] Ver estado\n"
-                 "  [5] Simular clave incorrecta / restaurarla\n"
                  "  [h] Ayuda                     [0] Salir")
         print(ayuda)
         while True:
@@ -546,9 +395,7 @@ class Engine:
             elif opcion == "3":
                 self.alternar_averia()
             elif opcion == "4":
-                print(f"Estación {self.ws_id}: {self.estado()} · cifrado: {self.estado_cifrado()}")
-            elif opcion == "5":
-                self.alternar_clave_falsa()
+                print(f"Estación {self.ws_id}: {self.estado()}")
             elif opcion == "h":
                 print(ayuda)
             elif opcion == "0":
@@ -564,10 +411,11 @@ class Engine:
 
         self.bus.conectar(self.ws_id)
         self.bus_listo.set()
-        self._vaciar_pendientes()
+        if self.pendiente_kafka is not None:
+            self.bus.publish(TOPIC_TELEMETRIA, self.pendiente_kafka)
+            self.pendiente_kafka = None
         threading.Thread(target=self.hilo_comandos, daemon=True).start()
         threading.Thread(target=self.hilo_riego, daemon=True).start()
-        threading.Thread(target=self.hilo_alive, daemon=True).start()
         log(f"Engine de {self.ws_id} listo")
         self.menu()
 

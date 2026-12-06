@@ -1,5 +1,4 @@
-# Release 2: CENTRAL ya NO usa este fichero (las WS se dan de alta en WM_Registry).
-# Solo lo usa el lanzador (Lanzar/) como ubicación por defecto de cada WS (ID,Ubicacion)
+# Estaciones autorizadas en CENTRAL (ID o ID,Ubicacion)
 WS-01,Campello
 WS-02,Retiro
 WS-03,San Juan

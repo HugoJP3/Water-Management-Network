@@ -1,1 +1,1 @@
-cryptography
+kafka-python

@@ -111,13 +111,11 @@ def consume_forever(bootstrap: str, stop_event):
                 continue
 
             try:
-                texto = msg.value().decode("utf-8")
+                fields = proto.unpack(msg.value().decode("utf-8"))
                 if msg.topic() == logic.T_FO_REQUESTS:
-                    # Los FO no cifran (lo permite el enunciado)
-                    logic.handle_request(proto.unpack(texto))
+                    logic.handle_request(fields)
                 elif msg.topic() == logic.T_WS_TELEMETRY:
-                    # Lo que envían las WS va cifrado: WS-01#<cifrado>
-                    logic.handle_ws_message(texto)
+                    logic.handle_telemetry(fields)
             except Exception:
                 # Un mensaje roto no debe tumbar a Central
                 logic.log("ERROR procesando un mensaje de Kafka:\n"

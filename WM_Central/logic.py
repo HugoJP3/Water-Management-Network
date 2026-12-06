@@ -31,11 +31,8 @@ import time
 from collections import deque
 from datetime import datetime
 
-import audit as A
-import crypto
 import database as db
 import protocol as proto
-from audit import audit
 
 # ----------------------------------------------------------------- topics
 T_FO_REQUESTS = "fo-requests"
@@ -95,59 +92,6 @@ def send(topic: str, message: str):
         _sender(topic, message)
 
 
-def send_ws(ws_id: str, order: str, *args, quiet: bool = False) -> bool:
-    """Envía una orden a UNA estación por ws-commands, CIFRADA con su clave.
-    send_ws("WS-01", "START", "FO-12", 60)  cifra  START#WS-01#FO-12#60
-    y lo mete en un sobre  WS-01#<cifrado>  (ver crypto.py).
-    Sin clave (no autenticada o revocada) no se puede enviar nada."""
-    key, _revoked = db.get_key(ws_id)
-    if not key:
-        if not quiet:
-            log(f"{ws_id} -> orden {order} NO enviada: la WS no tiene clave de cifrado")
-        return False
-    send(T_WS_COMMANDS, crypto.wrap(ws_id, key, proto.pack(order, ws_id, *args)))
-    return True
-
-
-# ----------------------------------------------- incidencias de cifrado
-# WS cuyos mensajes no se pueden descifrar ahora mismo: {ws_id: (desde, motivo)}
-_crypto_bad = {}
-
-
-def _crypto_incident(ws_id: str, motivo: str):
-    with _lock:
-        nueva = ws_id not in _crypto_bad
-        _crypto_bad[ws_id] = (time.time(), motivo)
-    if nueva:       # solo se avisa al cambiar de estado, no en cada mensaje
-        log(f"ERROR: Imposible conectar con {ws_id}. Mensajes no comprensibles ({motivo})")
-        audit(A.CRYPTO_ERROR, ws_id, "", motivo, "ERROR")
-        _db_quiet(db.set_crypto_issue, ws_id, motivo)   # para API_Central / Front
-
-
-def _crypto_ok(ws_id: str):
-    with _lock:
-        estaba = _crypto_bad.pop(ws_id, None)
-    if estaba:
-        log(f"{ws_id} -> comunicación cifrada RESTABLECIDA")
-        audit(A.CRYPTO_OK, ws_id, "", "Las claves vuelven a coincidir")
-        _db_quiet(db.clear_crypto_issue, ws_id)
-
-
-def _db_quiet(fn, *args):
-    """Escritura secundaria en la BD (solo informativa): si falla, se avisa
-    pero no se interrumpe lo que se estaba haciendo."""
-    try:
-        fn(*args)
-    except Exception as e:
-        log(f"AVISO: no se pudo actualizar la BD ({fn.__name__}): {e}")
-
-
-def crypto_issues() -> dict:
-    """{ws_id: motivo} de las WS con problemas de cifrado (para el panel/API)."""
-    with _lock:
-        return {ws: m for ws, (_t, m) in _crypto_bad.items()}
-
-
 # ---------------------------------------------------------------- operarios
 # Operarios INTERNOS del sistema. Viven en el código, no en operators.txt.
 #   ENGINE  -> riego pedido desde el menú de la propia estación (Engine)
@@ -186,9 +130,8 @@ def notify(operator_id: str, ws_id: str, text: str):
     send(T_FO_NOTIFICATIONS, proto.pack("NOTIFY", operator_id, ws_id, text))
 
 
-def _deny(operator_id: str, ws_id: str, motivo: str, ip: str = ""):
+def _deny(operator_id: str, ws_id: str, motivo: str):
     log(f"Riego DENEGADO a {operator_id} en {ws_id}: {motivo}")
-    audit(A.WATERING_DENIED, operator_id, ip, f"{ws_id}: {motivo}", "WARNING")
     send(T_FO_NOTIFICATIONS,
          proto.pack("REPLY", operator_id, ws_id, "DENIED", motivo))
 
@@ -238,7 +181,7 @@ def abort_session(ws_id: str, motivo: str, send_stop: bool = True) -> bool:
     db.end_watering(ws_id)          # la BD deja de ver la estación como REGANDO
 
     if send_stop:
-        send_ws(ws_id, "STOP")
+        send(T_WS_COMMANDS, proto.pack("STOP", ws_id))
     op = s["operator"]
     db.save_operator_summary(op, ws_id, float(litros), int(segundos), str(motivo))
     notify(op, ws_id, f"Riego interrumpido: {motivo}")
@@ -246,8 +189,6 @@ def abort_session(ws_id: str, motivo: str, send_stop: bool = True) -> bool:
          proto.pack("SUMMARY", op, ws_id, litros, segundos, motivo))
     log(f"{ws_id} -> riego de {op} interrumpido ({motivo}): "
         f"{litros} L en {segundos} s")
-    audit(A.WATERING_END, ws_id, "",
-          f"Riego de {op} interrumpido: {motivo} ({litros} L en {segundos} s)", "WARNING")
     return True
 
 
@@ -263,7 +204,7 @@ def check_stalled(now=None):
 
 
 # ---------------------------------------------------- mensajes de Kafka
-def handle_stop_request(op: str, ws_id: str, ip: str = ""):
+def handle_stop_request(op: str, ws_id: str):
     """fo-requests: STOP_REQUEST#operario#estacion.
 
     Un operario pide parar un riego. Solo se autoriza si ESE operario es
@@ -274,36 +215,28 @@ def handle_stop_request(op: str, ws_id: str, ip: str = ""):
     log(f"Petición de PARADA: {op} -> {ws_id}")
     if not is_valid_operator(op):
         notify(op, ws_id, "Parada denegada: operario no registrado")
-        audit(A.STOP_DENIED, op, ip, f"{ws_id}: operario no registrado", "WARNING")
         return
     with _lock:
         s = _sessions.get(ws_id)
         propietario = s["operator"] if s else None
     if propietario is None:
         notify(op, ws_id, "Parada denegada: la estación no tiene ningún riego en curso")
-        audit(A.STOP_DENIED, op, ip, f"{ws_id}: sin riego en curso")
         return
     if propietario != op:
         notify(op, ws_id, "Parada denegada: ese riego no es tuyo")
         log(f"{ws_id} -> {op} intentó parar un riego de {propietario}: DENEGADO")
-        audit(A.STOP_DENIED, op, ip, f"{ws_id}: el riego es de {propietario}", "WARNING")
         return
     notify(op, ws_id, "Parada autorizada. Enviando STOP a la estación")
-    audit(A.WATERING_STOP, op, ip, f"{ws_id}: parada pedida por el operario")
     # abort_session manda STOP a la WS y el SUMMARY final al operario
     abort_session(ws_id, f"detenido por el operario {op}")
 
 
 def handle_request(fields):
     """fo-requests: REQUEST#operario#estacion#segundos, LAST_SERVICE#operario
-    o STOP_REQUEST#operario#estacion.
-
-    Release 2: el FO añade su IP como ÚLTIMO campo opcional (#ip), porque
-    Kafka no nos dice quién envía un mensaje y la auditoría pide la IP del FO.
-    Sin ese campo se sigue aceptando el formato de la Release 1."""
+    o STOP_REQUEST#operario#estacion."""
     if fields and fields[0] == "STOP_REQUEST":
-        if len(fields) in (3, 4) and fields[1] and fields[2]:
-            handle_stop_request(fields[1], fields[2], fields[3] if len(fields) == 4 else "")
+        if len(fields) == 3 and fields[1] and fields[2]:
+            handle_stop_request(fields[1], fields[2])
         else:
             log(f"Petición de parada mal formada ignorada: {fields}")
         return
@@ -320,14 +253,12 @@ def handle_request(fields):
                  proto.pack("NOTIFY", op, "NONE", "No hay servicios previos registrados"))
         return
 
-    if len(fields) not in (4, 5) or fields[0] != "REQUEST":
+    if len(fields) != 4 or fields[0] != "REQUEST":
         log(f"Petición mal formada ignorada: {fields}")
         return
-    _, op, ws_id, secs_txt = fields[:4]
-    ip = fields[4] if len(fields) == 5 else ""
+    _, op, ws_id, secs_txt = fields
 
     log(f"Petición de riego: {op} -> {ws_id} ({secs_txt} s)")
-    audit(A.WATERING_REQUEST, op, ip, f"{ws_id} durante {secs_txt} s")
     notify(op, ws_id, "Petición recibida por CENTRAL")
 
     try:
@@ -335,11 +266,11 @@ def handle_request(fields):
         if secs <= 0:
             raise ValueError
     except ValueError:
-        _deny(op, ws_id, "Tiempo límite inválido", ip)
+        _deny(op, ws_id, "Tiempo límite inválido")
         return
 
     if not is_valid_operator(op):
-        _deny(op, ws_id, "Operario no registrado", ip)
+        _deny(op, ws_id, "Operario no registrado")
         return
 
     notify(op, ws_id, "Comprobando el estado de la estación...")
@@ -347,49 +278,14 @@ def handle_request(fields):
     # atómica (ver database.py): dos operarios a la vez no pueden coincidir.
     if not db.start_watering(ws_id, op):
         _, motivo = db.can_water(ws_id)
-        _deny(op, ws_id, motivo or "No se pudo iniciar el riego", ip)
+        _deny(op, ws_id, motivo or "No se pudo iniciar el riego")
         return
 
     _open_session(ws_id, op)
     notify(op, ws_id, "Estación disponible. Autorizando el riego")
     send(T_FO_NOTIFICATIONS, proto.pack("REPLY", op, ws_id, "ACCEPTED"))
-    send_ws(ws_id, "START", op, secs)
+    send(T_WS_COMMANDS, proto.pack("START", ws_id, op, secs))
     log(f"{ws_id} -> START enviado ({op}, {secs} s)")
-    audit(A.WATERING_START, op, ip, f"{ws_id}: riego autorizado ({secs} s)")
-
-
-def handle_ws_message(envelope: str):
-    """ws-telemetry: sobre cifrado  WS-01#<cifrado>  enviado por un Engine.
-    Lo descifra con la clave de ESA estación y se lo pasa a handle_telemetry.
-    Si no se puede descifrar -> incidencia "mensajes no comprensibles"."""
-    try:
-        ws_id, token = crypto.unwrap(envelope)
-    except crypto.CryptoError as e:
-        log(f"Mensaje de ws-telemetry descartado: {e}")
-        return
-    key, revoked = db.get_key(ws_id)
-    if not key:
-        _crypto_incident(ws_id, "claves revocadas" if revoked
-                         else "la WS no tiene clave: no se ha autenticado")
-        return
-    try:
-        fields = proto.unpack(crypto.decrypt(key, token))
-    except crypto.CryptoError:
-        _crypto_incident(ws_id, "clave de cifrado distinta en la WS y en CENTRAL")
-        return
-    # Dentro del mensaje cifrado debe venir el mismo id que en el sobre:
-    # así una WS no puede hacerse pasar por otra cambiando el sobre.
-    if len(fields) < 2 or fields[1] != ws_id:
-        log(f"{ws_id} -> mensaje cifrado con un id que no coincide: {fields[:2]}")
-        return
-    if fields[0] == "CRYPTO_ERROR":
-        # La WS nos entiende, pero NO entiende lo que le manda CENTRAL
-        _crypto_incident(ws_id, "la WS no puede descifrar los mensajes de CENTRAL")
-        return
-    _crypto_ok(ws_id)
-    if fields[0] == "ALIVE":        # latido del Engine: solo sirve para lo anterior
-        return
-    handle_telemetry(fields)
 
 
 def handle_telemetry(fields):
@@ -421,16 +317,7 @@ def handle_telemetry(fields):
         if nueva:
             db.set_watering(ws_id, op_name)
             log(f"{ws_id} -> riego en curso detectado por telemetría (operario: {op_name})")
-            audit(A.WATERING_START, ws_id, "", f"Riego detectado por telemetría ({op_name})")
         db.update_telemetry(ws_id, flow, volume)
-        # El FO ya no puede leer ws-telemetry (va cifrado con la clave de la
-        # WS): CENTRAL le reenvía SOLO la telemetría de su riego.
-        with _lock:
-            s = _sessions.get(ws_id)
-            op_actual = s["operator"] if s else None
-        if op_actual and op_actual not in ("MANUAL", "CENTRAL"):
-            send(T_FO_NOTIFICATIONS, proto.pack("TELEMETRY", op_actual, ws_id,
-                                                f"{flow:.1f}", f"{volume:.1f}"))
 
     elif kind == "REJECTED" and len(fields) >= 4:
         _, ws_id, op, motivo = fields[0], fields[1], fields[2], "#".join(fields[3:])
@@ -465,7 +352,6 @@ def handle_telemetry(fields):
         except Exception as e:
             log(f"Error guardando resumen de {op}: {e}")
         log(f"{ws_id} -> riego terminado ({motivo}): {litros} L en {segundos} s")
-        audit(A.WATERING_END, ws_id, "", f"Riego de {op} terminado ({motivo}): {litros} L en {segundos} s")
         if op not in ("MANUAL", "ENGINE", "CENTRAL"):
             send(T_FO_NOTIFICATIONS,
                  proto.pack("SUMMARY", op, ws_id, litros, segundos, motivo))
@@ -482,16 +368,15 @@ def _targets(ws_id: str):
     return [ws_id]
 
 
-def manual_start(ws_id: str, seconds: int = 60, actor: str = "PANEL", ip: str = ""):
+def manual_start(ws_id: str, seconds: int = 60):
     """Inicia un riego desde CENTRAL (como si fuera un operario).
     Devuelve [(estacion, ok, motivo)] para que el panel lo muestre."""
     resultados = []
     for w in _targets(ws_id):
         if db.start_watering(w, "CENTRAL"):
             _open_session(w, "CENTRAL")
-            send_ws(w, "START", "CENTRAL", seconds)
+            send(T_WS_COMMANDS, proto.pack("START", w, "CENTRAL", seconds))
             log(f"{w} -> riego manual iniciado desde CENTRAL ({seconds} s)")
-            audit(A.WATERING_START, actor, ip, f"{w}: riego iniciado desde CENTRAL ({seconds} s)")
             resultados.append((w, True, ""))
         else:
             _, motivo = db.can_water(w)
@@ -500,7 +385,7 @@ def manual_start(ws_id: str, seconds: int = 60, actor: str = "PANEL", ip: str = 
     return resultados
 
 
-def stop_watering(ws_id: str, actor: str = "PANEL", ip: str = ""):
+def stop_watering(ws_id: str):
     """Detiene desde CENTRAL el riego en curso de una estación (o de todas
     con 'ALL'), sea de un operario, de CENTRAL o manual. La estación NO
     queda bloqueada: vuelve a DISPONIBLE.
@@ -509,7 +394,6 @@ def stop_watering(ws_id: str, actor: str = "PANEL", ip: str = ""):
     for w in _targets(ws_id):
         if abort_session(w, "detenido por CENTRAL"):
             log(f"{w} -> riego DETENIDO desde CENTRAL")
-            audit(A.WATERING_STOP, actor, ip, f"{w}: riego detenido desde CENTRAL")
             resultados.append((w, True, ""))
         elif ws_id != "ALL":
             # Con ALL no listamos las que no regaban: sería ruido en el panel
@@ -519,40 +403,22 @@ def stop_watering(ws_id: str, actor: str = "PANEL", ip: str = ""):
     return resultados
 
 
-def revoke_keys(ws_id: str, actor: str = "PANEL", ip: str = ""):
-    """Revoca (borra) la clave simétrica de UNA estación ante una supuesta
-    vulnerabilidad. La WS queda FUERA DE SERVICIO: CENTRAL cierra la conexión
-    con su Monitor en el siguiente latido (ver wm_central.py), y el Monitor
-    tiene que volver a autenticarse desde su menú para recibir una clave nueva."""
-    # Primero se corta el riego (el STOP aún va cifrado con la clave vieja,
-    # que el Engine todavía tiene) y después se borra la clave.
-    abort_session(ws_id, "claves revocadas por CENTRAL")
-    db.revoke_key(ws_id)
-    with _lock:
-        _crypto_bad.pop(ws_id, None)
-    _db_quiet(db.clear_crypto_issue, ws_id)
-    log(f"{ws_id} -> claves REVOCADAS: fuera de servicio hasta que se reautentique")
-    audit(A.KEY_REVOKED, actor, ip, f"{ws_id}: claves revocadas, WS fuera de servicio", "WARNING")
-
-
-def block_station(ws_id: str, actor: str = "PANEL", ip: str = ""):
+def block_station(ws_id: str):
     """Pone la(s) estación(es) FUERA DE SERVICIO por orden de CENTRAL."""
     for w in _targets(ws_id):
         db.set_blocked(w, True)
         # La estación corta sola al recibir BLOCK, por eso send_stop=False
         abort_session(w, "estación bloqueada por CENTRAL", send_stop=False)
-        send_ws(w, "BLOCK", quiet=(ws_id == "ALL"))
+        send(T_WS_COMMANDS, proto.pack("BLOCK", w))
         log(f"{w} -> FUERA DE SERVICIO (orden de CENTRAL)")
-        audit(A.WS_BLOCKED, actor, ip, f"{w} puesta FUERA DE SERVICIO")
 
 
-def activate_station(ws_id: str, actor: str = "PANEL", ip: str = ""):
+def activate_station(ws_id: str):
     """Devuelve la(s) estación(es) a DISPONIBLE."""
     for w in _targets(ws_id):
         db.set_blocked(w, False)
-        send_ws(w, "ACTIVATE", quiet=(ws_id == "ALL"))
+        send(T_WS_COMMANDS, proto.pack("ACTIVATE", w))
         log(f"{w} -> ACTIVADA (orden de CENTRAL)")
-        audit(A.WS_ACTIVATED, actor, ip, f"{w} ACTIVADA")
 
 
 def sync_station(ws_id: str):
@@ -560,59 +426,8 @@ def sync_station(ws_id: str):
     recordamos, porque la estación no guarda ese estado al reiniciarse."""
     st = db.get_station(ws_id)
     if st and st["blocked"]:
-        send_ws(ws_id, "BLOCK")
+        send(T_WS_COMMANDS, proto.pack("BLOCK", ws_id))
         log(f"{ws_id} -> reconectada: se reenvía BLOCK (sigue fuera de servicio)")
-    if st and st["weather_alert"]:
-        send_ws(ws_id, "WEATHER_STOP")
-        log(f"{ws_id} -> reconectada: sigue con alerta climática (se reenvía la parada)")
-
-
-# ------------------------------------------------- alertas de WM_W (clima)
-# WM_W -> API_Central -> tabla weather_alert -> CENTRAL (cada segundo).
-# _weather_on: estaciones a las que CENTRAL ya ha aplicado la alerta.
-_weather_on = set()
-
-
-def apply_weather():
-    """Compara las alertas de la BD con las ya aplicadas y actúa en los cambios.
-
-    Alerta nueva: se manda WEATHER_STOP a la WS. Si está regando, el riego
-    NO se corta: termina con normalidad y después la WS queda FUERA DE
-    SERVICIO (lo deriva database._derive_status). Alerta cancelada:
-    WEATHER_OK y la WS se restaura."""
-    alertas = db.active_weather_alerts()
-    for ws_id, a in alertas.items():
-        if ws_id in _weather_on:
-            continue
-        _weather_on.add(ws_id)
-        lugar, motivo = a["city"] or "?", a["reason"] or "clima adverso"
-        st = db.get_station(ws_id)
-        regando = bool(st and st["watering"])
-        log(f"ALERTA CLIMÁTICA en {ws_id} ({lugar}): {motivo}. "
-            + ("El riego en curso terminará con normalidad y después la WS quedará "
-               "FUERA DE SERVICIO" if regando else "WS FUERA DE SERVICIO"))
-        audit(A.WEATHER_ALERT, "WM_W", "", f"{ws_id} ({lugar}): {motivo}", "WARNING")
-        send_ws(ws_id, "WEATHER_STOP", quiet=True)
-    for ws_id in list(_weather_on):
-        if ws_id not in alertas:
-            _weather_on.discard(ws_id)
-            log(f"Alerta climática CANCELADA en {ws_id}: la estación se restaura")
-            audit(A.WEATHER_CLEAR, "WM_W", "", f"{ws_id}: clima favorable")
-            send_ws(ws_id, "WEATHER_OK", quiet=True)
-
-
-# ------------------------------------------- órdenes del Front (API_Central)
-def process_front_commands():
-    """Ejecuta las órdenes que el Front ha dejado en la BD vía API_Central."""
-    for cmd in db.pending_front_commands():
-        actor = cmd["actor"] or "FRONT"
-        if cmd["action"] == "stop":
-            res = stop_watering(cmd["ws_id"], actor, cmd["ip"] or "")
-            ok = bool(res) and all(r[1] for r in res)
-            texto = "; ".join(f"{w}: {'riego detenido' if k else m}" for w, k, m in res)
-            db.finish_front_command(cmd["id"], "DONE" if ok else "FAILED", texto)
-        else:
-            db.finish_front_command(cmd["id"], "FAILED", f"Acción desconocida: {cmd['action']}")
 
 
 def broadcast_stations():
