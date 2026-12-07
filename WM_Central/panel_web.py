@@ -21,6 +21,7 @@ _ID_RE = re.compile(r"^[\w\-]{1,30}$")
 # ------------------------------------------------------------------ estado
 def _state() -> dict:
     stations = db.list_stations()
+    crypto_bad = logic.crypto_issues()
     summary = {}
     for s in stations:
         summary[s["status"]] = summary.get(s["status"], 0) + 1
@@ -32,6 +33,9 @@ def _state() -> dict:
             "flow": s["flow"],
             "volume": s["volume"],
             "operator": s["operator_id"] if s["status"] == db.WATERING else None,
+            "key_revoked": bool(s["key_revoked"]),
+            "has_key": bool(s["has_key"]),
+            "crypto_error": crypto_bad.get(s["id"]),
         } for s in stations],
         "summary": summary,
         "operators": logic.operators_overview(),
@@ -41,10 +45,11 @@ def _state() -> dict:
     }
 
 
-def _run_command(cmd: dict):
-    """Ejecuta una orden del panel. Devuelve (http_status, respuesta)."""
+def _run_command(cmd: dict, ip: str = ""):
+    """Ejecuta una orden del panel. Devuelve (http_status, respuesta).
+    ip = IP del navegador que da la orden (para la auditoría)."""
     action, ws = cmd.get("action"), cmd.get("ws")
-    if action not in ("start", "stop", "block", "activate"):
+    if action not in ("start", "stop", "block", "activate", "revoke"):
         return 400, {"ok": False, "error": "Acción desconocida"}
     if not isinstance(ws, str) or not (ws == "ALL" or _ID_RE.match(ws)):
         return 400, {"ok": False, "error": "Estación inválida"}
@@ -58,17 +63,22 @@ def _run_command(cmd: dict):
             seconds = 0
         if not 1 <= seconds <= 3600:
             return 400, {"ok": False, "error": "Duración inválida (1-3600 s)"}
-        results = logic.manual_start(ws, seconds)
+        results = logic.manual_start(ws, seconds, "PANEL", ip)
         return 200, {"ok": True, "results": [
             {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
     if action == "stop":
-        results = logic.stop_watering(ws)
+        results = logic.stop_watering(ws, "PANEL", ip)
         return 200, {"ok": True, "results": [
             {"ws": w, "ok": ok, "reason": reason} for w, ok, reason in results]}
+    if action == "revoke":
+        if ws == "ALL":
+            return 400, {"ok": False, "error": "Las claves se revocan de una WS concreta"}
+        logic.revoke_keys(ws, "PANEL", ip)
+        return 200, {"ok": True, "results": []}
     if action == "block":
-        logic.block_station(ws)
+        logic.block_station(ws, "PANEL", ip)
     else:
-        logic.activate_station(ws)
+        logic.activate_station(ws, "PANEL", ip)
     return 200, {"ok": True, "results": []}
 
 
@@ -141,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             return self._json(400, {"ok": False, "error": "Petición inválida"})
         try:
-            status, body = _run_command(cmd)
+            status, body = _run_command(cmd, self.client_address[0])
         except Exception:
             logic.log("ERROR en el panel (/api/command):\n" + traceback.format_exc())
             return self._json(500, {"ok": False, "error": "Error interno de CENTRAL (ver logs)"})
@@ -286,6 +296,7 @@ PAGE = r"""<!doctype html>
     <button id="bStop" style="border-color:#38bdf8; color:#38bdf8;">⏹ Detener Riego</button>
     <button id="bBlock" style="border-color:#f87171; color:#f87171;">⛔ Bloquear WS</button>
     <button id="bAct" style="border-color:#4ade80; color:#4ade80;">✔ Activar WS</button>
+    <button id="bRevoke" style="border-color:#c084fc; color:#c084fc;">🔑 Revocar claves</button>
     <label style="font-size:14px; color:var(--muted); cursor:pointer;"><input type="checkbox" id="all"> Aplicar a todas (ALL)</label>
   </div>
   <div id="sel" style="font-size:14px; font-weight:600; color:var(--accent);">Ninguna estación seleccionada</div>
@@ -343,6 +354,13 @@ function formatUptime(secs) {
   const m = Math.floor((secs % 3600) / 60);
   const s = secs % 60;
   return `${h > 0 ? h + 'h ' : ''}${m}m ${s}s`;
+}
+
+// Avisos de seguridad de una WS (claves revocadas / mensajes no comprensibles)
+function secNote(s) {
+  if (s.key_revoked) return " · claves revocadas";
+  if (s.crypto_error) return " · ⚠ mensajes no comprensibles";
+  return "";
 }
 
 function cell(text, cls) {
@@ -414,7 +432,7 @@ function render(d) {
     const live = s.status !== "DESCONECTADA";
     tr.appendChild(cell(s.id));
     tr.appendChild(cell(s.location));
-    tr.appendChild(cell(LABEL[s.status] || s.status));
+    tr.appendChild(cell((LABEL[s.status] || s.status) + secNote(s)));
     tr.appendChild(cell(live ? s.flow.toFixed(1) : "—", "num"));
     tr.appendChild(cell(live ? s.volume.toFixed(1) : "—", "num"));
     tr.appendChild(cell(s.operator || "—"));
@@ -439,6 +457,7 @@ function render(d) {
         💧 Caudal: <strong>${s.status !== 'DESCONECTADA' ? s.flow.toFixed(1) + ' L/min' : '—'}</strong><br>
         📊 Volumen: <strong>${s.status !== 'DESCONECTADA' ? s.volume.toFixed(1) + ' L' : '—'}</strong><br>
         👤 Operario: <strong>${s.operator || '—'}</strong>
+        ${secNote(s) ? '<br>⚠️ <strong>' + secNote(s).replace(/^ · /, '') + '</strong>' : ''}
       </div>
     `;
     grid.appendChild(card);
@@ -511,6 +530,10 @@ document.getElementById("bStart").onclick = () => command("start");
 document.getElementById("bStop").onclick = () => command("stop");
 document.getElementById("bBlock").onclick = () => command("block");
 document.getElementById("bAct").onclick = () => command("activate");
+document.getElementById("bRevoke").onclick = () => {
+  if (confirm("¿Revocar las claves de la estación seleccionada? Quedará FUERA DE SERVICIO "
+              + "hasta que su Monitor se vuelva a autenticar.")) command("revoke");
+};
 
 refresh();
 setInterval(refresh, 500);
