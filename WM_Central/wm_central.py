@@ -213,17 +213,23 @@ def handle_monitor(raw: socket.socket, addr):
 
 # --------------------------------------------------------------- mantenimiento
 def housekeeping(stop_event: threading.Event):
-    """Cada segundo: libera riegos sin telemetría. Cada 2 s: publica la lista
-    de estaciones en Kafka para los operarios."""
+    """Cada segundo: libera riegos sin telemetría, deja el latido de CENTRAL
+    en la BD (API_Central lo usa para saber si estamos vivos), aplica las
+    alertas climáticas de WM_W y ejecuta las órdenes del Front.
+    Cada 2 s: publica la lista de estaciones en Kafka para los operarios."""
     n = 0
     while not stop_event.wait(1.0):
         n += 1
-        try:
-            logic.check_stalled()
-            if n % 2 == 0:
-                logic.broadcast_stations()
-        except Exception:
-            log("ERROR en el hilo de mantenimiento:\n" + traceback.format_exc())
+        # Cada tarea por separado: si una falla (p. ej. BD ocupada) las demás siguen
+        for tarea in (logic.check_stalled,
+                      lambda: db.heartbeat("CENTRAL"),      # API_Central sabe que vivimos
+                      logic.apply_weather,                  # alertas de WM_W
+                      logic.process_front_commands,         # órdenes del Front
+                      lambda: n % 2 == 0 and logic.broadcast_stations()):
+            try:
+                tarea()
+            except Exception:
+                log("ERROR en el hilo de mantenimiento:\n" + traceback.format_exc())
 
 
 # ------------------------------------------------------------------- arranque

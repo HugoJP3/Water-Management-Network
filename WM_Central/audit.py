@@ -46,6 +46,8 @@ KEY_REVOKED = "KEY_REVOKED"            # CENTRAL revoca la clave de una WS
 CRYPTO_ERROR = "CRYPTO_ERROR"          # mensajes no comprensibles (claves distintas)
 CRYPTO_OK = "CRYPTO_OK"                # las claves vuelven a coincidir
 TLS_FAIL = "TLS_FAIL"                  # handshake TLS fallido en el socket
+WEATHER_ALERT = "WEATHER_ALERT"        # WM_W avisa de helada/lluvia en una WS
+WEATHER_CLEAR = "WEATHER_CLEAR"        # WM_W cancela la alerta
 ERROR = "ERROR"
 
 _print_lock = threading.Lock()

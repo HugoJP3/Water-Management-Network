@@ -106,6 +106,49 @@ def init_db():
                 reason      TEXT NOT NULL,
                 timestamp   TEXT NOT NULL
             )""")
+        # --- Tablas compartidas con API_Central (mismo DDL en api_db.py) ---
+        # weather_alert: alertas climáticas de WM_W (las escribe API_Central,
+        # CENTRAL las lee cada segundo y actúa).
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS weather_alert (
+                ws_id   TEXT PRIMARY KEY,
+                city    TEXT,
+                active  INTEGER NOT NULL DEFAULT 0,
+                reason  TEXT,
+                temp    REAL,
+                updated TEXT
+            )""")
+        # crypto_issue: WS con mensajes no comprensibles ahora mismo (para el Front)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS crypto_issue (
+                ws_id  TEXT PRIMARY KEY,
+                reason TEXT,
+                since  TEXT
+            )""")
+        # front_command: órdenes del Front (parar un riego). API_Central las
+        # encola y CENTRAL las ejecuta y deja el resultado.
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS front_command (
+                id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                action  TEXT NOT NULL,
+                ws_id   TEXT NOT NULL,
+                actor   TEXT,
+                ip      TEXT,
+                created REAL NOT NULL,
+                status  TEXT NOT NULL DEFAULT 'PENDING',
+                result  TEXT
+            )""")
+        # service_status: latido de CENTRAL y de WM_W (el Front ve si están vivos)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS service_status (
+                name      TEXT PRIMARY KEY,
+                last_seen REAL,
+                ok        INTEGER NOT NULL DEFAULT 1,
+                message   TEXT
+            )""")
+        c.execute("DELETE FROM crypto_issue")
+        # Órdenes del Front que quedaron sin ejecutar con CENTRAL apagada: caducan
+        c.execute("UPDATE front_command SET status = 'EXPIRED' WHERE status = 'PENDING'")
         c.execute("""
             UPDATE watering_station
             SET connected = 0, watering = 0, flow = 0, operator_id = NULL
@@ -243,7 +286,10 @@ def _derive_status(row) -> str:
     if row["leak"]:
         return LEAK
     if row["watering"]:
+        # Con alerta climática el riego en curso termina con normalidad
         return WATERING
+    if row["weather_alert"]:
+        return OUT_OF_SERVICE
     return AVAILABLE
 
 
@@ -329,6 +375,9 @@ def can_water(ws_id):
         return False, "La estación no existe"
     if st["status"] == AVAILABLE:
         return True, ""
+    if st["status"] == OUT_OF_SERVICE and st["weather_alert"]:
+        return False, (f"Alerta climática en {st['weather_city'] or st['location']}: "
+                       f"{st['weather_reason']}. La estación está fuera de servicio")
     motivos = {
         DISCONNECTED: "La estación está desconectada",
         OUT_OF_SERVICE: "La estación está fuera de servicio",
@@ -350,6 +399,7 @@ def start_watering(ws_id, operator_id) -> bool:
             SET watering = 1, flow = 0, volume = 0, operator_id = ?
             WHERE id = ? AND connected = 1 AND blocked = 0
                   AND leak = 0 AND watering = 0
+                  AND id NOT IN (SELECT ws_id FROM weather_alert WHERE active = 1)
         """, (operator_id, ws_id))
         return cur.rowcount == 1
 
@@ -391,11 +441,65 @@ _STATION_SELECT = """
            w.last_seen                  AS last_seen,
            r.token_expires              AS token_expires,
            COALESCE(k.revoked, 0)       AS key_revoked,
-           k.crypto_key IS NOT NULL     AS has_key
+           k.crypto_key IS NOT NULL     AS has_key,
+           COALESCE(a.active, 0)        AS weather_alert,
+           a.city                       AS weather_city,
+           a.temp                       AS weather_temp,
+           a.reason                     AS weather_reason,
+           ci.reason                    AS crypto_error
     FROM registry r
          LEFT JOIN watering_station w ON w.id = r.id
          LEFT JOIN ws_keys k          ON k.ws_id = r.id
+         LEFT JOIN weather_alert a    ON a.ws_id = r.id
+         LEFT JOIN crypto_issue ci    ON ci.ws_id = r.id
 """
+
+
+# ------------------------------------------- clima, Front y latidos (R2)
+def active_weather_alerts():
+    """{ws_id: fila} de las alertas climáticas activas."""
+    with _conn() as c:
+        rows = c.execute("SELECT * FROM weather_alert WHERE active = 1").fetchall()
+    return {r["ws_id"]: dict(r) for r in rows}
+
+
+def set_crypto_issue(ws_id, reason):
+    with _conn() as c:
+        c.execute("""INSERT INTO crypto_issue (ws_id, reason, since)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(ws_id) DO UPDATE SET reason = excluded.reason""",
+                  (ws_id, reason, datetime.now().isoformat(timespec="seconds")))
+
+
+def clear_crypto_issue(ws_id):
+    with _conn() as c:
+        c.execute("DELETE FROM crypto_issue WHERE ws_id = ?", (ws_id,))
+
+
+def heartbeat(name, ok=True, message=""):
+    """Latido de un servicio (CENTRAL) para que API_Central sepa si está vivo."""
+    with _conn() as c:
+        c.execute("""INSERT INTO service_status (name, last_seen, ok, message)
+                     VALUES (?, ?, ?, ?)
+                     ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen,
+                         ok = excluded.ok, message = excluded.message""",
+                  (name, time.time(), 1 if ok else 0, message))
+
+
+def pending_front_commands(max_age=15):
+    """Órdenes del Front por ejecutar. Las demasiado viejas caducan."""
+    with _conn() as c:
+        c.execute("UPDATE front_command SET status = 'EXPIRED' "
+                  "WHERE status = 'PENDING' AND created < ?", (time.time() - max_age,))
+        rows = c.execute("SELECT * FROM front_command WHERE status = 'PENDING' "
+                         "ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def finish_front_command(cmd_id, status, result):
+    with _conn() as c:
+        c.execute("UPDATE front_command SET status = ?, result = ? WHERE id = ?",
+                  (status, result, cmd_id))
 
 
 def get_station(ws_id):
