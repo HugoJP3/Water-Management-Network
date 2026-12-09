@@ -146,6 +146,9 @@ class Engine:
         self.clave_falsa = None        # != None -> simulando clave incorrecta
         self.incidencia_cifrado = False
         self.avisado_sin_clave = False
+        # Alerta climática (WM_W -> CENTRAL): no se admiten riegos nuevos;
+        # el que esté en curso termina con normalidad.
+        self.alerta_clima = False
         # Mensajes IMPORTANTES (fin de riego, rechazos) que no se han podido
         # enviar aún (sin Kafka o sin clave): se envían en cuanto se pueda.
         # Así no se pierde ninguna transacción.
@@ -238,7 +241,10 @@ class Engine:
             if self.clave is None:
                 return "FUERA DE SERVICIO (sin clave de cifrado)"
             if self.riego is not None:
-                return "REGANDO"
+                return ("REGANDO (alerta climática: al terminar quedará fuera de servicio)"
+                        if self.alerta_clima else "REGANDO")
+            if self.alerta_clima:
+                return "FUERA DE SERVICIO (alerta climática)"
             return "DISPONIBLE"
 
     def estado_cifrado(self):
@@ -271,6 +277,8 @@ class Engine:
                 return False, "la estación tiene una avería"
             if self.bloqueada:
                 return False, "la estación está fuera de servicio"
+            if self.alerta_clima:
+                return False, "alerta climática: la estación está fuera de servicio"
             if self.riego is not None:
                 return False, "ya está regando"
             if operario == "MANUAL" and not self.central_ok:
@@ -312,6 +320,7 @@ class Engine:
     def procesar_comando(self, sobre):
         """Órdenes de CENTRAL por ws-commands, CIFRADAS:  WS-01#<cifrado>
         Dentro: START#WS-01#FO-12#60 | STOP#WS-01 | BLOCK#WS-01 | ACTIVATE#WS-01
+                | WEATHER_STOP#WS-01 | WEATHER_OK#WS-01 (alertas climáticas)
         (CENTRAL ya no manda ALL: cifra una orden para cada estación)."""
         try:
             destino, token = crypto.unwrap(sobre)
@@ -370,6 +379,18 @@ class Engine:
             with self.lock:
                 self.bloqueada = False
             log("Estación ACTIVADA por orden de CENTRAL")
+        elif orden == "WEATHER_STOP":
+            # NO se corta el riego en curso: termina con normalidad
+            with self.lock:
+                self.alerta_clima = True
+                regando = self.riego is not None
+            log("ALERTA CLIMÁTICA (helada o lluvia): "
+                + ("el riego en curso terminará con normalidad y después la estación "
+                   "quedará FUERA DE SERVICIO" if regando else "estación FUERA DE SERVICIO"))
+        elif orden == "WEATHER_OK":
+            with self.lock:
+                self.alerta_clima = False
+            log("Clima favorable: alerta climática cancelada, estación RESTAURADA")
         else:
             log(f"Orden desconocida: {texto}")
 
