@@ -150,8 +150,8 @@ def crypto_issues() -> dict:
 
 # ---------------------------------------------------------------- operarios
 # Operarios INTERNOS del sistema. Viven en el código, no en operators.txt.
-#   ENGINE  -> riego pedido desde el menú de la propia estación (Engine)
 #   CENTRAL -> riego iniciado desde el panel de CENTRAL
+# (Un riego pedido desde el menú de la propia estación llega como MANUAL.)
 # operators.txt queda solo para los operarios reales que da de alta el admin.
 INTERNAL_OPERATORS = {
     "CENTRAL": "Admin: Riego iniciado desde central",
@@ -466,7 +466,7 @@ def handle_telemetry(fields):
             log(f"Error guardando resumen de {op}: {e}")
         log(f"{ws_id} -> riego terminado ({motivo}): {litros} L en {segundos} s")
         audit(A.WATERING_END, ws_id, "", f"Riego de {op} terminado ({motivo}): {litros} L en {segundos} s")
-        if op not in ("MANUAL", "ENGINE", "CENTRAL"):
+        if op not in ("MANUAL", "CENTRAL"):
             send(T_FO_NOTIFICATIONS,
                  proto.pack("SUMMARY", op, ws_id, litros, segundos, motivo))
 
