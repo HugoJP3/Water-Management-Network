@@ -151,6 +151,7 @@ class FieldOperator:
         # Hilo que ejecuta la petición o el fichero en curso. Así el menú queda
         # libre mientras se riega y el operario puede pedir la parada.
         self.trabajo = None
+        self.trabajo_es_fichero = False     # para no preguntar por un fichero que no hay
         self.cancelar_fichero = threading.Event()
 
     # ------------------------------------------- mensajes que llegan por Kafka
@@ -302,6 +303,7 @@ class FieldOperator:
             print("Ya hay una petición o un fichero en curso (opción 5 para parar)")
             return
         self.cancelar_fichero.clear()
+        self.trabajo_es_fichero = funcion == self.ejecutar_fichero
         self.trabajo = threading.Thread(target=funcion, args=args, daemon=True)
         self.trabajo.start()
 
@@ -403,7 +405,8 @@ class FieldOperator:
                     ws = input("Estación cuyo riego quieres parar (ej. WS-01): ").strip().upper()
                     if ws:
                         self.parar_riego(ws)
-                if self.trabajo is not None and self.trabajo.is_alive():
+                if (self.trabajo_es_fichero and self.trabajo is not None
+                        and self.trabajo.is_alive()):
                     resp = input("¿Cancelar también el resto del fichero? (s/N): ").strip().lower()
                     if resp == "s":
                         self.cancelar_fichero.set()
