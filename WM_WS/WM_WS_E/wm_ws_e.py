@@ -344,6 +344,10 @@ class Engine:
             # Se lo decimos a CENTRAL (cifrado con nuestra clave: si ella
             # tampoco lo entiende, también detectará la incidencia)
             self.publicar(protocol.pack("CRYPTO_ERROR", self.ws_id))
+            # Si estaba regando, se cierra la electroválvula: sin entender a
+            # CENTRAL no le llegaría su STOP, y CENTRAL ya da el riego por
+            # interrumpido (así no se riega sin control ni hay dos resúmenes).
+            self.terminar_riego("MENSAJES_NO_COMPRENSIBLES")
             return
         with self.lock:
             recuperada = self.incidencia_cifrado
