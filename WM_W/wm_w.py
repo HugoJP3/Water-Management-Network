@@ -147,6 +147,9 @@ class OficinaClima:
                 raise ErrorClima("API key de OpenWeather no válida") from e
             if e.code == 404:
                 raise ErrorClima(f"Ciudad '{ciudad}' no encontrada en OpenWeather") from e
+            if e.code == 429:       # plan gratuito: 60 llamadas/min -> máximo 4 ciudades cada 4 s
+                raise ErrorClima("Límite de llamadas de OpenWeather superado "
+                                 "(plan gratuito: máximo 4 ciudades distintas)") from e
             raise ErrorClima(f"OpenWeather respondió HTTP {e.code}") from e
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise ErrorClima("Imposible acceder al clima. Conexión con OpenWeather "
