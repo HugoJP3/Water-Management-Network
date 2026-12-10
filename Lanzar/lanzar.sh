@@ -22,11 +22,30 @@ cd "$DIR" || exit 1
 
 if [ -f "$DIR/.env" ]; then
     EC2_PUBLIC_IP=$(grep -E '^EC2_PUBLIC_IP=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    REGISTRY_API_KEY=$(grep -E '^REGISTRY_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    WEATHER_API_KEY=$(grep -E '^WEATHER_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
+    OPENWEATHER_API_KEY=$(grep -E '^OPENWEATHER_API_KEY=' "$DIR/.env" | cut -d '=' -f2- | tr -d '\r' | tr -d '"' | tr -d "'")
 fi
 
 EC2_PUBLIC_IP="${EC2_PUBLIC_IP:-localhost}"
 CENTRAL_PORT="5000"
 KAFKA_PORT="9092"
+REGISTRY_PORT="8443"
+API_PORT="8444"
+CRED_DIR="$DIR/credenciales"
+CERT_FILE="$DIR/certs/cert.pem"
+
+# IP de este PC vista hacia el servidor (auditoría de los FO). Con UDP
+# "connect" no se envía nada: solo se pregunta qué IP local se usaría.
+LOCAL_IP=$(python3 -c "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect((sys.argv[1],9092)); print(s.getsockname()[0])" "$EC2_PUBLIC_IP" 2>/dev/null)
+
+# Comando docker del Monitor (Release 2: Registry, API key, credenciales y certificado)
+construir_cmd_monitor() {   # $1=nombre $2=puerto $3=WS_ID $4=ubicacion
+    mkdir -p "$CRED_DIR"
+    local certvol=""
+    [ -f "$CERT_FILE" ] && certvol="-v \"$CERT_FILE:/app/certs/cert.pem:ro\""
+    echo "docker run -it --rm --name $1 -p $2:$2 -e REGISTRY_API_KEY=$REGISTRY_API_KEY -v \"$CRED_DIR:/app/credenciales\" $certvol wm_ws_m $2 $EC2_PUBLIC_IP:$CENTRAL_PORT $3 \"$4\" --registry $EC2_PUBLIC_IP:$REGISTRY_PORT"
+}
 PUERTO_BASE_WS=6000
 
 mostrar_ayuda() {
@@ -40,6 +59,7 @@ mostrar_ayuda() {
     echo "  ws | WS          : Water Station completa (Monitor + Engine)"
     echo "  engine | e       : Solo Engine(s) de Water Station"
     echo "  monitor | m      : Solo Monitor(es) de Water Station"
+    echo "  w | clima        : WM_W, oficina meteorologica (una sola instancia)"
     echo "  status           : Muestra instancias actualmente en marcha"
     echo "  clean | stop     : Detiene y elimina los contenedores lanzados"
     echo "================================================================="
@@ -97,15 +117,15 @@ fi
 
 if [ "$1" == "clean" ] || [ "$1" == "stop" ]; then
     echo "Deteniendo contenedores creados..."
-    docker ps -a --filter "name=fo_" --filter "name=ws_" -q | xargs -r docker stop
-    docker ps -a --filter "name=fo_" --filter "name=ws_" -q | xargs -r docker rm
+    docker ps -a --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" -q | xargs -r docker stop
+    docker ps -a --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" -q | xargs -r docker rm
     echo "Listo."
     exit 0
 fi
 
 if [ "$1" == "status" ]; then
     echo "Contenedores de prueba activos:"
-    docker ps --filter "name=fo_" --filter "name=ws_" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+    docker ps --filter "name=fo_" --filter "name=ws_" --filter "name=wm_w" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
     exit 0
 fi
 
@@ -113,7 +133,7 @@ CANTIDAD=""
 TIPO=""
 TARGET_ID=""
 EXTRA=""
-TIPOS_VALIDOS="fo operario ws estacion engine e monitor m"
+TIPOS_VALIDOS="fo operario ws estacion engine e monitor m w clima weather"
 
 for arg in "$@"; do
     arg_lower=$(echo "$arg" | tr '[:upper:]' '[:lower:]')
@@ -167,7 +187,7 @@ case "$TIPO" in
             FICHERO_ARG=""
             if [ -n "$EXTRA" ]; then FICHERO_ARG=" $EXTRA"; fi
 
-            CMD="docker run -it --rm --name $CONT_NAME $VOLS wm_fo $EC2_PUBLIC_IP:$KAFKA_PORT $FO_ID$FICHERO_ARG"
+            CMD="docker run -it --rm --name $CONT_NAME -e FO_IP=$LOCAL_IP $VOLS wm_fo $EC2_PUBLIC_IP:$KAFKA_PORT $FO_ID$FICHERO_ARG"
             echo "-> Lanzando $FO_ID..."
             lanzar_terminal "[$FO_ID] Field Operator" "$CMD"
             sleep 0.2
@@ -208,7 +228,7 @@ case "$TIPO" in
                 UBICACION=$(obtener_ubicacion "$WS_ID")
             fi
 
-            CMD_MONITOR="docker run -it --rm --name $NAME_M -p $PUERTO:$PUERTO wm_ws_m $PUERTO $EC2_PUBLIC_IP:$CENTRAL_PORT $WS_ID \"$UBICACION\""
+            CMD_MONITOR=$(construir_cmd_monitor "$NAME_M" "$PUERTO" "$WS_ID" "$UBICACION")
             CMD_ENGINE="docker run -it --rm --name $NAME_E --add-host=host.docker.internal:host-gateway wm_ws_e $EC2_PUBLIC_IP:$KAFKA_PORT host.docker.internal:$PUERTO"
 
             echo "-> Abriendo Monitor $WS_ID ($UBICACION) :$PUERTO..."
@@ -271,11 +291,26 @@ case "$TIPO" in
             PUERTO=$((PUERTO_BASE_WS + num))
             NAME_M=$(printf "ws_m_%02d" "$num")
             UBICACION="${EXTRA:-$(obtener_ubicacion "$WS_ID")}"
-            CMD_MONITOR="docker run -it --rm --name $NAME_M -p $PUERTO:$PUERTO wm_ws_m $PUERTO $EC2_PUBLIC_IP:$CENTRAL_PORT $WS_ID \"$UBICACION\""
+            CMD_MONITOR=$(construir_cmd_monitor "$NAME_M" "$PUERTO" "$WS_ID" "$UBICACION")
             echo "-> Lanzando Monitor $WS_ID ($UBICACION) en puerto :$PUERTO..."
             lanzar_terminal "[$WS_ID Monitor] :$PUERTO" "$CMD_MONITOR"
             sleep 0.3
         done
+        ;;
+
+    w|clima|weather)
+        # WM_W: una sola instancia. ciudades.txt se monta desde WM_W/ para
+        # poder editarlo en caliente (se relee cada 4 s, sin reiniciar nada).
+        if echo "$ACTIVOS" | grep -qx "wm_w"; then
+            echo "WM_W ya esta en marcha (contenedor wm_w)."
+        else
+            CERTVOL=""
+            [ -f "$CERT_FILE" ] && CERTVOL="-v \"$CERT_FILE:/app/certs/cert.pem:ro\""
+            CMD_W="docker run -it --rm --name wm_w -e WEATHER_API_KEY=$WEATHER_API_KEY -e OPENWEATHER_API_KEY=$OPENWEATHER_API_KEY -v \"$DIR/WM_W:/datos\" $CERTVOL wm_w --api https://$EC2_PUBLIC_IP:$API_PORT --ciudades /datos/ciudades.txt"
+            echo "-> Abriendo WM_W (API_Central https://$EC2_PUBLIC_IP:$API_PORT)..."
+            echo "   Ciudades editables en: $DIR/WM_W/ciudades.txt"
+            lanzar_terminal "[WM_W] Oficina meteorologica" "$CMD_W"
+        fi
         ;;
 
     *)
