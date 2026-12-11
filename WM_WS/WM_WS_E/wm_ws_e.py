@@ -283,6 +283,9 @@ class Engine:
                 return False, "ya está regando"
             if operario == "MANUAL" and not self.central_ok:
                 return False, "Imposible conectar con WM_Central (no se admiten riegos)"
+            # Sin entendernos con CENTRAL, el riego no quedaría controlado ni registrado
+            if operario == "MANUAL" and self.clave_falsa:
+                return False, "Mensajes con WM_Central no comprensibles (no se admiten riegos)"
             ahora = time.time()
             self.riego = {"operario": operario, "limite": segundos,
                           "inicio": ahora, "ultimo": ahora, "litros": 0.0}

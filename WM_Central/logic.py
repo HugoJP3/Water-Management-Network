@@ -148,6 +148,14 @@ def crypto_issues() -> dict:
         return {ws: m for ws, (_t, m) in _crypto_bad.items()}
 
 
+def _crypto_problem(ws_id: str):
+    """Motivo para no regar si la WS tiene una incidencia de cifrado (None si no).
+    Sin entendernos con la WS, su START no le llegaría: se deniega antes."""
+    with _lock:
+        bad = ws_id in _crypto_bad
+    return f"Imposible conectar con {ws_id}. Mensajes no comprensibles" if bad else None
+
+
 # ---------------------------------------------------------------- operarios
 # Operarios INTERNOS del sistema. Viven en el código, no en operators.txt.
 #   CENTRAL -> riego iniciado desde el panel de CENTRAL
@@ -343,6 +351,10 @@ def handle_request(fields):
         return
 
     notify(op, ws_id, "Comprobando el estado de la estación...")
+    problema = _crypto_problem(ws_id)
+    if problema:
+        _deny(op, ws_id, problema, ip)
+        return
     # start_watering comprueba y reserva la estación en una sola operación
     # atómica (ver database.py): dos operarios a la vez no pueden coincidir.
     if not db.start_watering(ws_id, op):
@@ -487,6 +499,11 @@ def manual_start(ws_id: str, seconds: int = 60, actor: str = "PANEL", ip: str = 
     Devuelve [(estacion, ok, motivo)] para que el panel lo muestre."""
     resultados = []
     for w in _targets(ws_id):
+        problema = _crypto_problem(w)
+        if problema:
+            log(f"{w} -> no se puede iniciar riego manual: {problema}")
+            resultados.append((w, False, problema))
+            continue
         if db.start_watering(w, "CENTRAL"):
             _open_session(w, "CENTRAL")
             send_ws(w, "START", "CENTRAL", seconds)
