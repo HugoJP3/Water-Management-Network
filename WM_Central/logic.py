@@ -131,6 +131,7 @@ def _crypto_ok(ws_id: str):
         log(f"{ws_id} -> comunicación cifrada RESTABLECIDA")
         audit(A.CRYPTO_OK, ws_id, "", "Las claves vuelven a coincidir")
         _db_quiet(db.clear_crypto_issue, ws_id)
+        sync_station(ws_id)
 
 
 def _db_quiet(fn, *args):
