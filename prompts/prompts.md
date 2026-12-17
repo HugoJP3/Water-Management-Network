@@ -37,3 +37,53 @@
 10. **UML**
 
 > Realiza un UML que represente los códigos que te proporcionamos y sus dependencias.
+
+---
+
+## Práctica 2: API REST y seguridad
+
+Para la Práctica 2 usamos la IA como apoyo para planificar, programar, probar y, sobre todo, entender cada parte antes de la defensa. Le pedimos siempre que explicara qué cambiaba, dónde y por qué, y que no tomara decisiones sin preguntarnos. Las operaciones de Git (commits, pulls y pushes) las hicimos siempre nosotros.
+
+11. **Planificación de la Práctica 2**
+
+> Analiza el enunciado y la guía de corrección de la Práctica 2 y compáralos con lo que ya tenemos de la Práctica 1. Dinos qué módulos nuevos hay que crear (WM_Registry, API_Central, Front y WM_W), qué cambia en los existentes, en qué orden conviene hacerlo y cómo repartirlo entre los dos según nuestro documento de reparto (Hugo: seguridad y despliegue; Zahra: API REST y auditoría). Explica cada decisión: tenemos que poder defender cualquier línea en la corrección.
+
+12. **WM_Registry y certificados**
+
+> Diseña WM_Registry como una API REST sobre HTTPS para dar de alta, renovar, consultar y dar de baja estaciones. Los clientes deben autenticarse, el token que se entrega a la estación tiene que caducar y no queremos guardarlo en claro. Explícanos cómo generar el certificado, qué es la clave pública y la privada, dónde va cada una y cómo probar la API con Postman.
+
+13. **Autenticación de las estaciones y cifrado simétrico**
+
+> Las estaciones tienen que autenticarse en WM_Central con el token del Registry por un canal seguro, y después todos los mensajes entre Central y cada estación deben ir cifrados con una clave simétrica distinta por estación, que Central pueda revocar. Propón el algoritmo y justifícalo, explica cómo se entrega la clave al Monitor y al Engine, y cómo detectamos que las claves no coinciden aunque no haya ningún riego en marcha.
+
+14. **API_Central y Front**
+
+> Diseña API_Central para que el Front y WM_W no hablen directamente con WM_Central, y para que la caída de uno no afecte al otro. Define los endpoints, quién puede usar cada uno y cómo se pasan las órdenes del Front (parar un riego) a Central. El Front debe poder abrirse en varios navegadores a la vez y mostrar el estado, los errores y la auditoría.
+
+15. **WM_W y OpenWeather**
+
+> Implementa la oficina meteorológica: consulta OpenWeather cada 4 segundos para la ubicación de cada estación, avisa a API_Central de heladas o lluvia y permite cambiar las ciudades sin reiniciar, desde un menú o editando un fichero. Explícanos los límites del plan gratuito y qué pasa si OpenWeather o API_Central no responden.
+
+16. **Auditoría**
+
+> Diseña la auditoría que pide el enunciado: qué eventos registrar, con qué campos (fecha, origen, quién, IP, acción y nivel) y dónde guardarlos para que la puedan escribir varios módulos y consultarla el Front. ¿Cómo obtenemos la IP de un operario si sus mensajes llegan por Kafka?
+
+17. **Despliegue en AWS y lanzadores**
+
+> Adapta el compose.yml y los lanzadores de la Práctica 1 a los módulos nuevos: certificados, claves en el .env y nunca en el código ni en GitHub, puertos del Security Group y la IP pública de la EC2, que cambia en cada arranque. En el laboratorio solo podemos usar Docker.
+
+18. **Pruebas y correcciones**
+
+> Comprueba que está todo subido, haz las pruebas de la guía de corrección de principio a fin y arregla lo que falle, explicándonos cada fallo antes de cambiar nada. Dinos qué commits tenemos que hacer.
+
+> (En el laboratorio) Al pulsar [5] en el Engine para simular la clave incorrecta, el sistema nos sigue dejando iniciar un riego. Si Central no entiende a la estación, ¿qué cifrado había? Explícanos qué pasa y corrígelo.
+
+19. **Comprensión y Teoría**
+
+> Explícanos con teoría todo lo que hace el programa: qué API expone cada módulo, quién se conecta a quién, cómo se cifra cada conexión, qué es un certificado digital, los topics de Kafka y los grupos de consumo. Corrige nuestras respuestas cuando nos equivoquemos.
+
+> ¿El Monitor con Central va solo con TLS, o con TLS y Fernet? ¿El Diffie-Hellman no lo puede leer cualquiera que tenga la clave pública? ¿Por qué usamos a la vez un group_id propio y el id de la estación delante del mensaje?
+
+20. **Revisión de la memoria**
+
+> Revisa nuestra memoria con el código: dinos qué no coincide con lo que hace el programa o qué falta, y explícanos las dudas que nos han surgido al leerla.
