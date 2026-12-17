@@ -78,6 +78,10 @@ Para la Práctica 2 usamos la IA como apoyo para planificar, programar, probar y
 
 > (En el laboratorio) Al pulsar [5] en el Engine para simular la clave incorrecta, el sistema nos sigue dejando iniciar un riego. Si Central no entiende a la estación, ¿qué cifrado había? Explícanos qué pasa y corrígelo.
 
+> (Repasando la caída de servicios) Al hacer `docker compose stop broker` y volver a arrancarlo, CENTRAL se recupera, pero el FO y el Engine no: el FO no recibe el final de su riego y no puede pedir otro. Nos puede pedir que paremos cualquier servicio en la defensa. ¿Por qué pasa? Arréglalo, pruébalo antes parando el broker y dinos qué pruebas repetir por si el cambio afecta a otras cosas.
+
+> Ya se reconectan, pero durante la caída del broker la estación siguió regando los 120 s y el FO recibió dos resúmenes (1.3 L según CENTRAL y 10.8 L según la estación). ¿Por qué no cuadran? Arréglalo y pásanos las pruebas nuevas.
+
 19. **Comprensión y Teoría**
 
 > Explícanos con teoría todo lo que hace el programa: qué API expone cada módulo, quién se conecta a quién, cómo se cifra cada conexión, qué es un certificado digital, los topics de Kafka y los grupos de consumo. Corrige nuestras respuestas cuando nos equivoquemos.

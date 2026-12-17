@@ -120,12 +120,25 @@ class KafkaBus:
             return False, str(e)
 
     def escuchar(self, callback):
-        """Bloquea para siempre, llamando a callback(texto) por cada mensaje."""
-        for registro in self.consumer:
+        """Bloquea para siempre, llamando a callback(texto) por cada mensaje.
+        Si el broker cae, el consumidor lanza una excepción: la capturamos y
+        reintentamos cada 3 s (sin esto, el hilo moría y no se recuperaba)."""
+        caido = False
+        while True:
             try:
-                callback(registro.value.decode("utf-8"))
+                for registro in self.consumer:
+                    if caido:
+                        log("Conexión con Kafka restablecida")
+                        caido = False
+                    try:
+                        callback(registro.value.decode("utf-8"))
+                    except Exception as e:
+                        log(f"Error procesando mensaje de Kafka: {e}")
             except Exception as e:
-                log(f"Error procesando mensaje de Kafka: {e}")
+                if not caido:
+                    log(f"Kafka no disponible ({type(e).__name__}). Reintentando cada 3 s...")
+                    caido = True
+                time.sleep(3)
 
 
 # ================================================================== ENGINE
@@ -494,10 +507,25 @@ class Engine:
                                         f"{ahora - r['inicio']:.0f}")
                 caducado = (ahora - r["inicio"]) >= r["limite"]
                 resumen = f"Regando ({r['operario']}): {caudal:.1f} L/min, {r['litros']:.1f} L"
-            self.publicar(mensaje)
+            entregada = self.publicar(mensaje)
             log(resumen)
             if caducado:
                 self.terminar_riego("TIEMPO")
+            elif not entregada:
+                self.cortar_riego_sin_central()
+
+    def cortar_riego_sin_central(self):
+        """La telemetría no llega a CENTRAL (p. ej. Kafka caído): tampoco nos
+        llegaría su STOP, así que se cierra la electroválvula para no regar sin
+        control. No se envía END_WATERING: CENTRAL ya da el riego por
+        interrumpido al dejar de recibir telemetría (check_stalled), y un fin
+        enviado al volver Kafka sería un segundo resumen."""
+        with self.lock:
+            r, self.riego = self.riego, None
+        if r is not None:
+            log(f"RIEGO CORTADO: la telemetría no llega a WM_Central (Kafka no disponible). "
+                f"{r['litros']:.1f} L en {time.time() - r['inicio']:.0f} s "
+                "(electroválvula CERRADA). CENTRAL lo da por interrumpido")
 
     def hilo_alive(self):
         """Latido cifrado: CENTRAL comprueba con él que las claves coinciden."""

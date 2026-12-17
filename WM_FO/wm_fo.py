@@ -125,12 +125,25 @@ class KafkaBus:
             log(f"No se pudo publicar en {topic}: {e}")
 
     def escuchar(self, callback):
-        """Bloquea para siempre, llamando a callback(tema, texto) por cada mensaje."""
-        for registro in self.consumer:
+        """Bloquea para siempre, llamando a callback(tema, texto) por cada mensaje.
+        Si el broker cae, el consumidor lanza una excepción: la capturamos y
+        reintentamos cada 3 s (sin esto, el hilo moría y no se recuperaba)."""
+        caido = False
+        while True:
             try:
-                callback(registro.topic, registro.value.decode("utf-8"))
+                for registro in self.consumer:
+                    if caido:
+                        log("Conexión con Kafka restablecida")
+                        caido = False
+                    try:
+                        callback(registro.topic, registro.value.decode("utf-8"))
+                    except Exception as e:
+                        log(f"Error procesando mensaje de Kafka: {e}")
             except Exception as e:
-                log(f"Error procesando mensaje de Kafka: {e}")
+                if not caido:
+                    log(f"Kafka no disponible ({type(e).__name__}). Reintentando cada 3 s...")
+                    caido = True
+                time.sleep(3)
 
 
 # ===================================================================== FO
